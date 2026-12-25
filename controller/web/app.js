@@ -88,7 +88,8 @@
       deskIntroTitle: '这是 DD远程 的应用桌面', deskIntroApps: '这里只列出 Android 设备上允许远控的应用',
       deskIntroPrivate: '点开的应用在独立的虚拟屏幕上运行，不会出现在 Android 设备的屏幕上', deskIntroOk: '开始使用', deskIntroNever: '不再提醒',
       advancedSecurity: '安全校验', advancedPairing: '配对管理',
-      routeLan: '同一 Wi‑Fi', routeP2p: '互联网直连',
+      routeLan: '局域网直连', routeP2p: '互联网直连',
+      videoPath: '画面线路', inputPath: '操作线路',
       soundCaptureError: '被控端暂时无法采集声音，正在重试。',
       soundPlaybackError: '声音播放失败，请点击画面重试。',
       soundUnsupported: '当前浏览器不支持声音播放。',
@@ -194,7 +195,8 @@
       deskIntroTitle: 'Your DD-Remote app desktop', deskIntroApps: 'Only the apps allowed on the Android device appear here',
       deskIntroPrivate: "Apps you open run on their own virtual screen and never show on the Android device's own screen", deskIntroOk: 'Get started', deskIntroNever: "Don't show again",
       advancedSecurity: 'Security', advancedPairing: 'Pairing',
-      routeLan: 'Same Wi‑Fi', routeP2p: 'Internet direct',
+      routeLan: 'LAN direct', routeP2p: 'Internet direct',
+      videoPath: 'Video route', inputPath: 'Input route',
       soundCaptureError: 'The Android device could not capture sound. Retrying.',
       soundPlaybackError: 'Sound playback failed. Tap the screen to retry.',
       soundUnsupported: 'This browser does not support sound playback.',
@@ -582,7 +584,7 @@
     statusPill.classList.toggle('good', isGood);
     statusPill.classList.toggle('fair', !isPoor && isWarn && connOnline);
     statusPill.classList.toggle('poor', isPoor);
-    const route = videoRoute();
+    const route = routeLabel(videoTransport);
     const shortRoute = route === '–' ? '' : route.split(' · ')[0];
     const rttEl = $('nav-rtt');
     if (rttEl) {
@@ -891,19 +893,19 @@
     showStats();
   }
 
-  function videoRoute() {
-    if (!videoTransport) return '–';
+  function routeLabel(transport) {
+    if (!transport) return '–';
     // Both peers use STUN only. Video received on the data channel travels directly over ICE.
-    if (videoTransport === 'rtc') return rtc?.path === 'lan' ? words.routeLan : rtc?.path === 'p2p' ? words.routeP2p : words.routeRtc;
+    if (transport === 'rtc') return rtc?.path === 'lan' ? words.routeLan : rtc?.path === 'p2p' ? words.routeP2p : words.routeRtc;
     if (inApp) {
       const phone = devices.find(p => p.ip === currentIp);
       if (phone?.route === 'accountless') {
         if (phone.tailcatPath === 'direct') return words.routeTailcatDirect;
         if (phone.tailcatPath === 'derp') return words.routeTailcatRelay;
       }
-      return tailnetRoutes[phone?.route] || words.routeTunnel;
+      return tailnetRoutes[phone?.route] || (iceServers.length ? words.routeTunnel : words.routeWs);
     }
-    return videoTransport === 'ws' ? words.routeWs : words.routeHttp;
+    return transport === 'ws' ? words.routeWs : words.routeHttp;
   }
 
   function connectionStability() {
@@ -930,8 +932,13 @@
     $('st-rate').textContent = streamKbps ? `${(streamKbps / 1000).toFixed(1)} Mbps` : '–';
     const activeW = canvas.width, activeH = canvas.height;
     $('st-stream').textContent = videoTransport && activeW && activeH ? `${activeW} × ${activeH}` : '–';
-    const route = videoRoute();
+    const route = routeLabel(videoTransport);
     $('st-route').textContent = route;
+    const input = rtcControl() ? 'rtc' : live() ? 'ws' : null;
+    const split = videoTransport && input && routeLabel(input) !== route;
+    $('st-route-title').textContent = split ? words.videoPath : words.stRoute;
+    $('input-route').hidden = !split;
+    $('st-input-route').textContent = split ? routeLabel(input) : '';
     renderConnPill();
     $('conn-card')?.classList.toggle('live', connOnline && linkKind === null);
     updateStatusPill();
@@ -1659,16 +1666,20 @@
     attempt.remoteIce.length = 0;
   }
 
-  // Which way the data channels go: both ends on host addresses in private ranges is the local network,
-  // anything else (server-reflexive, peer-reflexive or public host addresses) is a direct path over the Internet.
+  // A peer-reflexive candidate can still be a LAN address. A hidden address
+  // or a public IPv6 host address alone cannot establish an Internet hop.
   const PRIVATE_ADDRESS = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i;
-  function candidateIsLocal(candidate) {
-    if (!candidate || candidate.candidateType !== 'host') return false;
-    const address = candidate.address || candidate.ip || '';
-    return !address || address.endsWith('.local') || PRIVATE_ADDRESS.test(address);
+  function candidateScope(candidate) {
+    const address = (candidate?.address || candidate?.ip || '').replace(/^::ffff:/i, '');
+    if (!address || !candidate.candidateType || candidate.candidateType === 'relay') return '';
+    if (PRIVATE_ADDRESS.test(address) || /\.local\.?$/i.test(address)) return 'lan';
+    if (candidate.candidateType === 'srflx' || candidate.candidateType === 'prflx') return 'public';
+    return '';
   }
   async function detectRtcPath(attempt) {
     if (!attempt?.pc?.getStats) return;
+    const check = attempt.pathCheck = (attempt.pathCheck || 0) + 1;
+    attempt.pathCheckedAt = performance.now();
     try {
       const stats = await attempt.pc.getStats();
       let pair = null;
@@ -1678,14 +1689,21 @@
       if (!pair) stats.forEach(report => {
         if (!pair && report.type === 'candidate-pair' && report.state === 'succeeded' && (report.selected || report.nominated)) pair = report;
       });
-      if (!pair || rtc !== attempt) return;
-      const local = stats.get(pair.localCandidateId), remote = stats.get(pair.remoteCandidateId);
-      const path = candidateIsLocal(local) && candidateIsLocal(remote) ? 'lan' : 'p2p';
+      if (rtc !== attempt || check !== attempt.pathCheck) return;
+      const local = candidateScope(pair && stats.get(pair.localCandidateId));
+      const remote = candidateScope(pair && stats.get(pair.remoteCandidateId));
+      const path = local === 'lan' && remote === 'lan' ? 'lan'
+        : iceServers.length && (remote === 'public' || local === 'public') ? 'p2p' : '';
       if (attempt.path !== path) {
         attempt.path = path;
         showStats();
       }
-    } catch (_) { /* Stats are only for the label. */ }
+    } catch (_) {
+      if (rtc === attempt && check === attempt.pathCheck && attempt.path) {
+        attempt.path = '';
+        showStats();
+      }
+    }
   }
 
   // An ICE restart keeps the data channels and finds a new path after the network changes, instead of starting over.
@@ -1851,8 +1869,9 @@
         else if (state === 'failed') suspendRtc(attempt);
         else if (state === 'disconnected') waitForRtcRecovery(attempt);
         else if (state === 'connected' || state === 'completed') {
+          const alreadyReady = attempt.ready;
           refreshRtcReady(attempt);
-          if (attempt.ready) detectRtcPath(attempt);
+          if (alreadyReady) detectRtcPath(attempt);
         }
       };
       pc.onconnectionstatechange = () => {
@@ -2162,6 +2181,8 @@
   function probeLinks() {
     if (!live() && !rtc?.ready) return;
     const now = performance.now();
+    // The selected pair can change without a new ICE connection-state event.
+    if (rtc?.ready && !document.hidden && now - rtc.pathCheckedAt >= 6000) detectRtcPath(rtc);
     if (!engineRecovering && rtc?.ready && now - lastRtcAt > 5800) suspendRtc(rtc);
     const timeout = rtcControl() ? SIGNAL_TIMEOUT_MS : CONTROL_TIMEOUT_MS;
     if (live() && now - lastControlAt > timeout) { relink(); return; }

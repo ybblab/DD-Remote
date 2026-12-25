@@ -215,11 +215,12 @@
                 <svg id="open-devices-chev" class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
               </button>
               <div class="stats">
-                <div class="stat wide"><span class="t-caption" data-i18n="stRoute">Route</span><b id="st-route">–</b></div>
+                <div class="stat wide"><span class="t-caption" id="st-route-title" data-i18n="stRoute">Route</span><b id="st-route">–</b></div>
                 <div class="stat"><span class="t-caption" data-i18n="stRtt">Latency</span><b id="st-rtt">–</b></div>
                 <div class="stat"><span class="t-caption" data-i18n="stFps">Frame rate</span><b id="st-fps">–</b></div>
                 <div class="stat"><span class="t-caption" data-i18n="stRate">Bitrate</span><b id="st-rate">–</b></div>
                 <div class="stat"><span class="t-caption" data-i18n="stStream">Picture</span><b id="st-stream">–</b></div>
+                <div class="stat wide" id="input-route" hidden><span class="t-caption" data-i18n="inputPath">Input route</span><b id="st-input-route">–</b></div>
               </div>
               <div id="sound-notice" class="row t-caption" role="status" hidden></div>
               <button id="quick-setting" class="row no-tile" type="button" role="switch" aria-checked="false" hidden>
