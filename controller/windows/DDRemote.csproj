@@ -19,7 +19,8 @@
     <Copyright>Copyright 2026 ybblab. Apache-2.0.</Copyright>
     <!-- Lets the app be built on macOS and Linux too (CI and scripts/dist.sh); it runs on Windows only. -->
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- WinForms needs to resolve Windows input language IDs even when UI resources are limited. -->
+    <InvariantGlobalization>false</InvariantGlobalization>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <!-- WebView2's package also carries its WPF control, which this app does not use. -->
     <NoWarn>$(NoWarn);MSB3277</NoWarn>
