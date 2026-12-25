@@ -37,10 +37,12 @@ func runAccountless(scanner *bufio.Scanner, dir, target, port, initialInterface 
 		return errors.New("invalid accountless identity")
 	}
 	clear(saved)
+	derpCache := openDERPMapCache(filepath.Join(dir, "derpmap-cache.json"))
 	var allowed tailcat.KeySet
 	server := &tailcat.Server{
 		Key: identity.Private, PresharedKey: identity.Public.PresharedKey,
 		AllowClient: allowed.Contains, Logf: func(string, ...any) {},
+		DERPMapCache: derpCache,
 	}
 	if len(identity.Public.Region) > 0 {
 		server.Region = identity.Public.Region[0]
@@ -72,7 +74,7 @@ func runAccountless(scanner *bufio.Scanner, dir, target, port, initialInterface 
 					stopInvite()
 					inviteCtx, stop := context.WithTimeout(ctx, 3*time.Minute)
 					stopInvite = stop
-					go servePairingInvite(inviteCtx, target, cmd.Invite)
+					go servePairingInvite(inviteCtx, target, cmd.Invite, derpCache)
 				}
 			case "cancel_invite":
 				stopInvite()
@@ -97,10 +99,10 @@ func runAccountless(scanner *bufio.Scanner, dir, target, port, initialInterface 
 				keys = next
 			case "network":
 				current, err := os.ReadFile(path)
-				if shouldRebindAccountless(cmd.Rebind, cmd.DefaultInterface, initialInterface, initial, current, err) {
+				if reason := accountlessRebindReason(cmd.Rebind, cmd.DefaultInterface, initialInterface, initial, current, err); reason != "" {
 					// Android's Go network monitor may miss a route change or leave DERP/UDP sockets half-open
 					// after Doze or background network blocking. Restart with the same identity to refresh them.
-					emit(map[string]any{"type": "rebind"})
+					emit(map[string]any{"type": "rebind", "reason": reason})
 					return
 				}
 			}
@@ -114,6 +116,9 @@ func runAccountless(scanner *bufio.Scanner, dir, target, port, initialInterface 
 	defer server.Close()
 	defer cancel()
 	close(ready)
+	if len(identity.Public.Region) > 0 {
+		go warmDERPMap(ctx, derpCache)
+	}
 	address := server.TailcatAddr()
 	info, err := tailcat.ParseAddr(address)
 	if err != nil {
@@ -174,13 +179,20 @@ func runAccountless(scanner *bufio.Scanner, dir, target, port, initialInterface 
 // An empty default route during a handoff waits for the next active interface; an explicit rebind
 // (e.g. leaving Doze or background network unblock) refreshes stale DERP/UDP sockets even if the IP stayed the same.
 func shouldRebindAccountless(rebind bool, defaultInterface, initialInterface string, before, after []byte, readErr error) bool {
+	return accountlessRebindReason(rebind, defaultInterface, initialInterface, before, after, readErr) != ""
+}
+
+func accountlessRebindReason(rebind bool, defaultInterface, initialInterface string, before, after []byte, readErr error) string {
 	if defaultInterface == "" {
-		return false
+		return ""
 	}
-	if rebind || defaultInterface != initialInterface {
-		return true
+	if defaultInterface != initialInterface || (readErr == nil && routeChanged(before, after, initialInterface)) {
+		return "network_changed"
 	}
-	return readErr == nil && routeChanged(before, after, initialInterface)
+	if rebind {
+		return "refresh"
+	}
+	return ""
 }
 
 // routeChanged says whether the default interface's own addresses differ between two interfaces.json snapshots.

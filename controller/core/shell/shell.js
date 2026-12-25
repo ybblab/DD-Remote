@@ -23,8 +23,11 @@
       pairCatPaste: '粘贴邀请码',
       pairCatInvite: 'Tailcat 邀请码', pairCatPasteHint: '粘贴 Android 设备上生成的完整邀请码。',
       pairCatCodeInvalid: '请粘贴完整的长邀请码。',
-      pairCatRetrying: '还没联系到被控端，正在重新连接。请保持邀请页面打开，并检查两端网络。',
-      pairCatConnectingTitle: '正在连接', pairCatConnecting: '正在联系 Android 设备…',
+      pairCatRetrying: '暂未联系到被控端，正在重试连接。请保持邀请页面打开，并检查两端网络。',
+      pairCatConnectingTitle: '正在连接',
+      pairCatFetching: '正在获取中继节点列表…',
+      pairCatConnectingRelay: '正在连接中继并握手…',
+      pairCatSecuring: '正在建立加密连接…',
       pairCatWaitingTitle: '确认配对', pairCatVerifyCode: '配对校验码',
       pairCatWaiting: '核对两端的校验码。确认一致后，在被控端点「一致，允许配对」。',
       pairCatWaitBadge: '等待 Android 设备确认',
@@ -32,8 +35,10 @@
       pairCatRetry: '返回重试',
       pairCatFailedTitle: '未完成配对',
       pairCatInvalid: '邀请码无效、已失效或已取消。请在 Android 设备上生成新邀请。',
+      pairCatUnreachable: '无法通过中继联系到 Android 设备。请检查两端网络；若 Android 端刚切换过网络，请重新生成邀请。',
       pairCatMismatch: '设备身份校验失败，请确认邀请码来自你要连接的 Android 设备。',
       pairCatFailed: '暂时无法完成配对，请重试。',
+      pairCatRelayMeta: region => `中继 ${region}`,
       pairAccountReady: '在 Android 设备上开启远程控制并登录同一 Tailscale 账号，设备会自动出现在「我的设备」。',
       pairAccountReadyWithAccount: account => `当前账号：${account}。请确认 Android 设备已开启远程控制，且在「连接方式」里显示相同的 Tailscale 账号和网络。`,
       pairAccountHint: '两端登录同一账号自动发现设备',
@@ -187,8 +192,11 @@
       pairCatPaste: 'Paste invitation',
       pairCatInvite: 'Tailcat invitation', pairCatPasteHint: 'Paste the full invitation from the Android device.',
       pairCatCodeInvalid: 'Paste the full invitation code.',
-      pairCatRetrying: 'Retrying the connection. Keep the invitation open on Android and check both networks.',
-      pairCatConnectingTitle: 'Connecting', pairCatConnecting: 'Contacting the Android device…',
+      pairCatRetrying: 'Trying again over the relay. Keep the invitation open on Android and check both networks.',
+      pairCatConnectingTitle: 'Connecting',
+      pairCatFetching: 'Getting relay list…',
+      pairCatConnectingRelay: 'Connecting to relay…',
+      pairCatSecuring: 'Establishing encrypted connection…',
       pairCatWaitingTitle: 'Confirm pairing', pairCatVerifyCode: 'Verification code',
       pairCatWaiting: 'Check that the codes match, then tap Codes match, allow pairing on Android.',
       pairCatWaitBadge: 'Waiting for Android approval',
@@ -196,8 +204,10 @@
       pairCatRetry: 'Try again',
       pairCatFailedTitle: 'Pairing incomplete',
       pairCatInvalid: 'The invitation is invalid, expired or canceled. Create a new one on Android.',
+      pairCatUnreachable: 'Could not reach the Android device through the relay. Check both networks, or create a new invitation if Android switched networks.',
       pairCatMismatch: 'Device verification failed. Check that the invitation came from the intended Android device.',
       pairCatFailed: 'Pairing could not be completed. Try again.',
+      pairCatRelayMeta: region => `Relay ${region}`,
       pairAccountReady: 'On Android, turn on remote control and sign in to the same Tailscale account. The device will appear in My devices.',
       pairAccountReadyWithAccount: account => `Signed in as ${account}. Check that Remote is on and Android shows the same Tailscale account and tailnet under Connection.`,
       pairAccountHint: 'Sign in to the same account on both devices',
@@ -1573,7 +1583,7 @@
   let nativeDiscoveryTimer, lanCamera, lanScanTimer, lanGeneration = 0, lanPairing = false;
   let macQRRequest = null;
   let pairPane = 'choice', pairDiscoveryTimer = 0, pendingVerification = null, pairChannel = 'lan', selectedPairPhone = '';
-  let tailcatJob = '', tailcatPollTimer = 0, tailcatDeadline = 0, tailcatGeneration = 0;
+  let tailcatJob = '', tailcatPollTimer = 0, tailcatDeadline = 0, tailcatGeneration = 0, tailcatStartedAt = 0;
   let tailcatReturnPane = 'scan';
   const pairPages = {
     choice: 'pair-choice', scan: 'pair-scan-page', code: 'pair-code-page', account: 'pair-account-page',
@@ -1748,6 +1758,9 @@
     if (id) api('/api/tailcat/invite', { action: 'cancel', id }).catch(() => {});
   }
 
+  const tailcatConnectingStates = ['fetching_relays', 'connecting_relay', 'securing', 'retrying'];
+  const tailcatFastPollStates = ['fetching_relays', 'connecting_relay', 'securing'];
+
   function showTailcatPairing(state) {
     if (state.state === 'paired') {
       if (state.phone?.displayName) savePhoneInfo(state.phone.ip, { name: state.phone.displayName, model: state.phone.model });
@@ -1755,7 +1768,7 @@
       return;
     }
     const waiting = state.state === 'waiting';
-    const connecting = state.state === 'connecting' || state.state === 'retrying';
+    const connecting = tailcatConnectingStates.includes(state.state);
     const failed = !waiting && !connecting;
     const verification = $('pair-cat-verification');
     const code = waiting ? state.verification || '' : '';
@@ -1771,9 +1784,23 @@
     const titleKey = waiting ? 'pairCatWaitingTitle' : connecting ? 'pairCatConnectingTitle' : 'pairCatFailedTitle';
     labelPairingElement('connection-heading', titleKey);
     labelPairingElement('pair-cat-status', {
-      waiting: 'pairCatWaiting', connecting: 'pairCatConnecting', retrying: 'pairCatRetrying', expired: 'pairCatInvalid',
-      mismatch: 'pairCatMismatch', failed: 'pairCatFailed',
+      waiting: 'pairCatWaiting',
+      fetching_relays: 'pairCatFetching',
+      connecting_relay: 'pairCatConnectingRelay',
+      securing: 'pairCatSecuring',
+      retrying: 'pairCatRetrying',
+      expired: 'pairCatInvalid',
+      unreachable: 'pairCatUnreachable',
+      mismatch: 'pairCatMismatch',
+      failed: 'pairCatFailed',
     }[state.state] || 'pairCatFailed');
+    const detail = $('pair-cat-detail');
+    const parts = [];
+    if (state.stats?.regionCode) parts.push(T.pairCatRelayMeta(state.stats.regionCode));
+    const elapsedMs = state.stats?.totalMs || (tailcatStartedAt ? Math.round(performance.now() - tailcatStartedAt) : 0);
+    if (elapsedMs >= 1000 && !waiting) parts.push(`${(elapsedMs / 1000).toFixed(1)}s`);
+    detail.hidden = parts.length === 0;
+    detail.textContent = parts.join(' · ');
   }
 
   async function pollTailcatPairing(id) {
@@ -1783,15 +1810,17 @@
       showTailcatPairing({ state: 'expired' });
       return;
     }
+    let delay = 1000;
     try {
       const state = await api('/api/tailcat/invite', { action: 'status', id });
       if (id !== tailcatJob) return;
       showTailcatPairing(state);
-      if (!['waiting', 'connecting', 'retrying'].includes(state.state)) return;
+      if (state.state !== 'waiting' && !tailcatConnectingStates.includes(state.state)) return;
+      if (tailcatFastPollStates.includes(state.state)) delay = 400;
     } catch (_) {
       if (id !== tailcatJob) return;
     }
-    tailcatPollTimer = setTimeout(() => pollTailcatPairing(id), 1000);
+    tailcatPollTimer = setTimeout(() => pollTailcatPairing(id), delay);
   }
 
   async function startTailcatPairing(invitation, via) {
@@ -1799,8 +1828,9 @@
     tailcatReturnPane = pairPane;
     showPairPane('catWait');
     const generation = ++tailcatGeneration;
-    tailcatDeadline = performance.now() + 185000;
-    showTailcatPairing({ state: 'connecting' });
+    tailcatStartedAt = performance.now();
+    tailcatDeadline = tailcatStartedAt + 185000;
+    showTailcatPairing({ state: 'fetching_relays' });
     try {
       const reply = await api('/api/tailcat/invite', { action: 'start', invitation, via });
       if (generation !== tailcatGeneration || pairPane !== 'catWait' || !addingDevice) {
@@ -1870,7 +1900,11 @@
   }
 
   $('pair-nearby').addEventListener('click', () => { pairChannel = 'lan'; showPairPane('scan'); });
-  $('pair-cat').addEventListener('click', () => { pairChannel = 'tailcat'; showPairPane('scan'); });
+  $('pair-cat').addEventListener('click', () => {
+    pairChannel = 'tailcat';
+    showPairPane('scan');
+    api('/api/tailcat/invite', { action: 'prepare' }).catch(() => {});
+  });
   $('pair-account').addEventListener('click', () => showPairPane('account'));
   $('pair-scan').addEventListener('click', () => { if (pairPane !== 'scan') showPairPane('scan', false); });
   $('pair-enter-code').addEventListener('click', () => { if (pairPane !== 'code') showPairPane('code', false); });

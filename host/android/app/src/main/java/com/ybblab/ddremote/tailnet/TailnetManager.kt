@@ -213,21 +213,44 @@ class TailnetManager(
         }
         thread(name = "tailnet-reader", isDaemon = true) {
             var rebinding = false
+            var rebindReason = ""
             try {
                 child.inputStream.bufferedReader().forEachLine { line ->
                     synchronized(this) {
                         if (process !== child) return@forEachLine
-                        if (accountless && line.contains("\"rebind\"") &&
-                            runCatching { JSONObject(line).optString("type") }.getOrNull() == "rebind"
-                        ) {
-                            rebinding = true
-                            return@forEachLine
+                        if (accountless && line.contains("\"rebind\"")) {
+                            val event = runCatching { JSONObject(line) }.getOrNull()
+                            if (event?.optString("type") == "rebind") {
+                                rebinding = true
+                                rebindReason = event.optString("reason")
+                                return@forEachLine
+                            }
                         }
                         if (accountless && line.contains("\"invite_")) {
                             val event = runCatching { JSONObject(line) }.getOrNull()
                             when (event?.optString("type")) {
-                                "invite_ready" -> invitations.ready(event.optString("id"), event.optString("connection"))
-                                "invite_error" -> invitations.fail(event.optString("id"))
+                                "invite_stage" -> invitations.stage(event.optString("id"), event.optString("stage"))
+                                "invite_ready" -> {
+                                    invitations.ready(
+                                        event.optString("id"),
+                                        event.optString("connection"),
+                                        event.optLong("altRegion", 0L),
+                                    )
+                                    Log.i(TAG, "invite ready ${formatInviteMetrics(event.optJSONObject("metrics"))}")
+                                }
+                                "invite_error" -> {
+                                    invitations.fail(event.optString("id"))
+                                    Log.w(TAG, "invite error reason=${event.optString("reason")} ${formatInviteMetrics(event.optJSONObject("metrics"))}")
+                                }
+                                "invite_alt_error" -> Log.w(
+                                    TAG,
+                                    "invite backup relay skipped region=${event.optLong("regionId")} reason=${event.optString("reason")}",
+                                )
+                                "invite_peer" -> Log.i(
+                                    TAG,
+                                    "invite peer region=${event.optLong("regionId")}(${event.optString("regionCode")}) " +
+                                        "backup=${event.optBoolean("isBackup")} sinceReadyMs=${event.optLong("sinceReadyMs")}",
+                                )
                             }
                             return@forEachLine
                         }
@@ -243,7 +266,13 @@ class TailnetManager(
                 if (process !== child) return@thread
                 child.destroy()
                 process = null
-                invitations.cancel(TailcatInvitations.Phase.UNAVAILABLE)
+                val activeInvite = invitations.view.value.phase in ACTIVE_INVITE_PHASES
+                if (activeInvite) {
+                    val reason = if (rebinding && rebindReason == "network_changed") {
+                        TailcatInvitations.CancelReason.NETWORK_CHANGED
+                    } else TailcatInvitations.CancelReason.FAILED
+                    invitations.cancel(TailcatInvitations.Phase.UNAVAILABLE, reason)
+                }
                 nextStartAt = SystemClock.elapsedRealtime() + restartDelay
                 _state.value = if (rebinding) TailnetState(TailnetState.Status.STARTING)
                 else TailnetState(TailnetState.Status.ERROR, message = "stopped")
@@ -261,7 +290,7 @@ class TailnetManager(
     @Synchronized
     internal fun startPairingInvitation(pin: String) {
         if (!accountless || !enabled || _state.value.status != TailnetState.Status.RUNNING || pin.isEmpty()) {
-            invitations.cancel(TailcatInvitations.Phase.UNAVAILABLE)
+            invitations.cancel(TailcatInvitations.Phase.UNAVAILABLE, TailcatInvitations.CancelReason.FAILED)
             return
         }
         val id = invitations.begin(pin)
@@ -272,18 +301,23 @@ class TailnetManager(
 
     @Synchronized
     internal fun cancelPairingInvitation(keepReceipt: Boolean = false, expired: Boolean = false) {
-        val phase = invitations.view.value.phase
+        val current = invitations.view.value
+        val phase = current.phase
         if (keepReceipt && phase == TailcatInvitations.Phase.COMPLETE) {
             // Stop the ephemeral WireGuard pairing listener immediately once pairing succeeded, while keeping UI receipt briefly.
             if (accountless) tellHelper(JSONObject().put("cmd", "cancel_invite").toString())
             return
         }
         invitationClock.removeCallbacks(expireInvitation)
-        invitations.cancel(if (expired) when (phase) {
-            TailcatInvitations.Phase.COMPLETE -> TailcatInvitations.Phase.IDLE
-            TailcatInvitations.Phase.UNAVAILABLE -> phase
-            else -> TailcatInvitations.Phase.EXPIRED
-        } else TailcatInvitations.Phase.IDLE)
+        invitations.cancel(
+            if (expired) when (phase) {
+                TailcatInvitations.Phase.COMPLETE -> TailcatInvitations.Phase.IDLE
+                TailcatInvitations.Phase.UNAVAILABLE -> phase
+                else -> TailcatInvitations.Phase.EXPIRED
+            } else TailcatInvitations.Phase.IDLE,
+            reason = if (expired && phase == TailcatInvitations.Phase.UNAVAILABLE) current.reason
+            else TailcatInvitations.CancelReason.NONE,
+        )
         if (accountless) tellHelper(JSONObject().put("cmd", "cancel_invite").toString())
     }
 
@@ -488,7 +522,35 @@ class TailnetManager(
         return if (model.isEmpty()) "dd-remote-phone" else "dd-remote-$model"
     }
 
+    private fun formatInviteMetrics(metrics: JSONObject?): String {
+        if (metrics == null) return ""
+        val parts = mutableListOf<String>()
+        if (metrics.has("derpMs")) parts += "derpMs=${metrics.optLong("derpMs")}"
+        if (metrics.has("derpCached")) parts += "cached=${metrics.optBoolean("derpCached")}"
+        if (metrics.has("netcheckMs")) parts += "netcheckMs=${metrics.optLong("netcheckMs")}"
+        if (metrics.has("regionsChecked")) parts += "regions=${metrics.optInt("regionsChecked")}"
+        if (metrics.has("serverStartMs")) parts += "startMs=${metrics.optLong("serverStartMs")}"
+        if (metrics.has("totalMs")) parts += "totalMs=${metrics.optLong("totalMs")}"
+        if (metrics.has("regionId")) {
+            val code = metrics.optString("regionCode")
+            val rtt = if (metrics.has("primaryRttMs")) "@${metrics.optLong("primaryRttMs")}ms" else ""
+            parts += "primary=${metrics.optLong("regionId")}${if (code.isNotEmpty()) "($code)" else ""}$rtt"
+        }
+        if (metrics.has("altRegionId")) {
+            val code = metrics.optString("altRegionCode")
+            val rtt = if (metrics.has("altRttMs")) "@${metrics.optLong("altRttMs")}ms" else ""
+            parts += "alt=${metrics.optLong("altRegionId")}${if (code.isNotEmpty()) "($code)" else ""}$rtt"
+        }
+        return parts.joinToString(" ")
+    }
+
     private companion object {
+        private val ACTIVE_INVITE_PHASES = setOf(
+            TailcatInvitations.Phase.STARTING,
+            TailcatInvitations.Phase.READY,
+            TailcatInvitations.Phase.PENDING,
+            TailcatInvitations.Phase.APPROVED,
+        )
         private const val NETWORK_SETTLE_MS = 1_500L
         private const val LOGOUT_WAIT_S = 12L
         const val TAG = "RemoteTailnet"

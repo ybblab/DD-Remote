@@ -454,7 +454,11 @@
     <string name="ui_pair_tailcat_invite_help">Create an invitation to scan or copy. It expires after three minutes.</string>
     <string name="ui_pair_tailcat_create">Create one-time invitation</string>
     <string name="ui_pair_tailcat_preparing">Creating invitation…</string>
+    <string name="ui_pair_tailcat_fetching_relays">Getting relay list…</string>
+    <string name="ui_pair_tailcat_selecting_relay">Measuring relay latency…</string>
+    <string name="ui_pair_tailcat_starting_relay">Opening relay connection…</string>
     <string name="ui_pair_tailcat_failed">Could not create an invitation. Try again.</string>
+    <string name="ui_pair_tailcat_network_changed">The network changed, so the previous invitation is no longer valid. Create a new one.</string>
     <string name="ui_pair_tailcat_expired">The invitation expired. Create a new one and try pairing again on the controller.</string>
     <string name="ui_pair_tailcat_copy">Copy invitation code</string>
     <string name="ui_pair_tailcat_code">Invitation code</string>

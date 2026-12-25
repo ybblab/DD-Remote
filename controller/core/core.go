@@ -335,7 +335,8 @@ func Start(opts Options) (*Core, error) {
 	shellHost := ln.Addr().String()
 	shellOrigin := fmt.Sprintf("http://%s", shellHost)
 	tokens := &tokenStore{dir: opts.Dir, box: tokenBox}
-	proxies := &proxySet{dir: opts.Dir, server: s, byIP: map[netip.Addr]*proxy{}, hub: h, shellOrigin: shellOrigin, tokens: tokens, accountless: accountless}
+	derpCache := openDERPMapCache(filepath.Join(opts.Dir, "derpmap-cache.json"))
+	proxies := &proxySet{dir: opts.Dir, bgCtx: ctx, server: s, byIP: map[netip.Addr]*proxy{}, hub: h, shellOrigin: shellOrigin, tokens: tokens, accountless: accountless, derpCache: derpCache}
 	h.presenceChecks = make(chan chan struct{})
 	if err := tokens.rekey(proxies.allPins()); err != nil {
 		_ = ln.Close()
@@ -979,6 +980,9 @@ func shellHandler(h *hub, key, shellHost, shellOrigin string, proxies *proxySet,
 			return
 		}
 		switch body.Action {
+		case "prepare":
+			proxies.warmTailcatDERP()
+			w.WriteHeader(http.StatusNoContent)
 		case "start":
 			invite, err := parseTailcatInvitation(body.Invitation)
 			if err != nil || (body.Via != "qr" && body.Via != "code") {
@@ -1550,6 +1554,7 @@ func probeDirectPath(ctx context.Context, interval time.Duration, ping func(cont
 type proxySet struct {
 	mu             sync.Mutex
 	dir            string
+	bgCtx          context.Context
 	server         *tsnet.Server
 	dialFn         func(ctx context.Context, network, addr string) (net.Conn, error)
 	byIP           map[netip.Addr]*proxy
@@ -1557,6 +1562,7 @@ type proxySet struct {
 	tokens         *tokenStore
 	shellOrigin    string
 	accountless    *accountlessStore
+	derpCache      *derpMapCache
 	tailcatPairing tailcatPairing
 	closed         bool
 	pins           map[string]string    // Immutable between writes, accessed under mu.

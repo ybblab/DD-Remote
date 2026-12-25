@@ -16,12 +16,16 @@ internal class TailcatInvitations(
     private val random: SecureRandom = SecureRandom(),
 ) {
     enum class Phase { IDLE, STARTING, READY, PENDING, APPROVED, COMPLETE, UNAVAILABLE, EXPIRED }
+    enum class PrepareStage { NONE, FETCHING_RELAYS, SELECTING_RELAY, STARTING_RELAY }
+    enum class CancelReason { NONE, FAILED, NETWORK_CHANGED }
     data class View(
         val phase: Phase = Phase.IDLE,
         val invitation: String = "",
         val verification: String = "",
         val requestId: String = "",
         val controller: String = "",
+        val stage: PrepareStage = PrepareStage.NONE,
+        val reason: CancelReason = CancelReason.NONE,
     ) {
         override fun toString() = "Tailcat invitation: $phase"
     }
@@ -53,27 +57,40 @@ internal class TailcatInvitations(
     }
 
     @Synchronized
-    fun ready(id: String, address: String) {
+    fun stage(id: String, rawStage: String) {
+        if (!isCurrent(id) || _view.value.phase != Phase.STARTING) return
+        val next = when (rawStage) {
+            "fetching_relays" -> PrepareStage.FETCHING_RELAYS
+            "selecting_relay" -> PrepareStage.SELECTING_RELAY
+            "starting_relay" -> PrepareStage.STARTING_RELAY
+            else -> return
+        }
+        if (_view.value.stage != next) _view.value = _view.value.copy(stage = next)
+    }
+
+    @Synchronized
+    fun ready(id: String, address: String, altRegion: Long = 0L) {
         if (!isCurrent(id) || _view.value.phase != Phase.STARTING) return
         if (!ADDRESS.matches(address)) {
-            cancel(Phase.UNAVAILABLE)
+            cancel(Phase.UNAVAILABLE, CancelReason.FAILED)
             return
         }
-        _view.value = View(Phase.READY, invitation = "ddremote://tailcat?v=1&addr=$address&pin=$pin&id=$id")
+        val alt = if (altRegion in 1L..999_999_999L) "&alt=$altRegion" else ""
+        _view.value = View(Phase.READY, invitation = "ddremote://tailcat?v=1&addr=$address&pin=$pin&id=$id$alt")
     }
 
     @Synchronized
-    fun fail(id: String) {
-        if (isCurrent(id)) cancel(Phase.UNAVAILABLE)
+    fun fail(id: String, reason: CancelReason = CancelReason.FAILED) {
+        if (isCurrent(id)) cancel(Phase.UNAVAILABLE, reason)
     }
 
     @Synchronized
-    fun cancel(phase: Phase = Phase.IDLE) {
+    fun cancel(phase: Phase = Phase.IDLE, reason: CancelReason = CancelReason.NONE) {
         id = ""
         pin = ""
         expires = 0
         request = null
-        _view.value = View(phase)
+        _view.value = View(phase, reason = reason)
     }
 
     @Synchronized

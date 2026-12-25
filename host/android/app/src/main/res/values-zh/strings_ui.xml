@@ -448,7 +448,11 @@
     <string name="ui_pair_tailcat_invite_help">生成邀请后，可以扫码或复制邀请码。邀请 3 分钟后失效。</string>
     <string name="ui_pair_tailcat_create">生成一次性邀请</string>
     <string name="ui_pair_tailcat_preparing">正在生成邀请…</string>
+    <string name="ui_pair_tailcat_fetching_relays">正在获取中继节点列表…</string>
+    <string name="ui_pair_tailcat_selecting_relay">正在测速选择中继…</string>
+    <string name="ui_pair_tailcat_starting_relay">正在连接中继节点…</string>
     <string name="ui_pair_tailcat_failed">暂时无法生成邀请，请重试。</string>
+    <string name="ui_pair_tailcat_network_changed">网络已切换，原邀请已失效，请重新生成。</string>
     <string name="ui_pair_tailcat_expired">邀请已过期。请生成新邀请，再在控制端重新配对。</string>
     <string name="ui_pair_tailcat_copy">复制邀请码</string>
     <string name="ui_pair_tailcat_code">邀请码</string>

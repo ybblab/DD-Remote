@@ -1051,15 +1051,23 @@ private fun TailcatInviteContent(
         when (phase) {
             TailcatInvitations.Phase.IDLE, TailcatInvitations.Phase.UNAVAILABLE, TailcatInvitations.Phase.EXPIRED -> {
                 val description = when (phase) {
-                    TailcatInvitations.Phase.UNAVAILABLE -> R.string.ui_pair_tailcat_failed
+                    TailcatInvitations.Phase.UNAVAILABLE -> if (invite.reason == TailcatInvitations.CancelReason.NETWORK_CHANGED) {
+                        R.string.ui_pair_tailcat_network_changed
+                    } else R.string.ui_pair_tailcat_failed
                     TailcatInvitations.Phase.EXPIRED -> R.string.ui_pair_tailcat_expired
                     else -> R.string.ui_pair_tailcat_invite_help
                 }
                 TailcatPairingCard(RemoteIcons.Link, R.string.ui_pair_tailcat_invite_title, description)
             }
             TailcatInvitations.Phase.STARTING -> {
+                val message = when (if (creating) TailcatInvitations.PrepareStage.NONE else invite.stage) {
+                    TailcatInvitations.PrepareStage.FETCHING_RELAYS -> R.string.ui_pair_tailcat_fetching_relays
+                    TailcatInvitations.PrepareStage.SELECTING_RELAY -> R.string.ui_pair_tailcat_selecting_relay
+                    TailcatInvitations.PrepareStage.STARTING_RELAY -> R.string.ui_pair_tailcat_starting_relay
+                    TailcatInvitations.PrepareStage.NONE -> R.string.ui_pair_tailcat_preparing
+                }
                 TailcatPairingCard(RemoteIcons.Link, R.string.ui_pair_tailcat_invite_title) {
-                    PairingWaitingStatus(R.string.ui_pair_tailcat_preparing)
+                    PairingWaitingStatus(message)
                 }
             }
             TailcatInvitations.Phase.READY -> {

@@ -160,6 +160,7 @@ body{background:var(--canvas);color:var(--ink);font:13.5px/19px var(--sans);-web
   letter-spacing:.08em;color:var(--ink);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;-webkit-user-select:text;user-select:text}
 #pair-cat-wait-page .pair-hero{gap:14px}
 #pair-cat-wait-pill{white-space:normal}
+.pair-cat-detail{margin-top:-6px;font-variant-numeric:tabular-nums}
 
 .pair-account-card{display:flex;flex-direction:column;gap:12px;padding:18px 16px}
 .pair-account-top{display:flex;align-items:center;justify-content:space-between;gap:10px}

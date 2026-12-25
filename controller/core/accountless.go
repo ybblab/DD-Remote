@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"maps"
 	"net"
 	"net/netip"
@@ -179,28 +180,45 @@ func (s *accountlessStore) dial(ctx context.Context, id string, port uint16) (ne
 	}
 	// Reannounce the peer after an idle period in case the phone restarted or rebound after sleep.
 	pinged := false
+	var pingMs int64
 	if !client.recentlyReceived() && client.DERPRegion() != nil {
 		pinged = true
-		if _, err := client.Ping(ctx); err != nil {
+		t0 := time.Now()
+		_, err := client.Ping(ctx)
+		pingMs = time.Since(t0).Milliseconds()
+		if err != nil {
+			log.Printf("tailcat dial ping failed region=%s pingMs=%d err=%v", regionCodeOf(client.DERPRegion()), pingMs, err)
 			if ctx.Err() != context.Canceled {
 				s.notePresence(id, client, false)
 			}
 			return nil, err
 		}
 	}
+	tDial := time.Now()
 	conn, err := client.DialTCPPort(ctx, port)
+	dialMs := time.Since(tDial).Milliseconds()
 	if err != nil && !pinged && ctx.Err() == nil && client.DERPRegion() != nil {
 		// The phone may have locked/rebound within the recent-traffic window; re-handshake once without dropping live streams.
-		if _, pingErr := client.Ping(ctx); pingErr == nil {
+		pinged = true
+		t0 := time.Now()
+		_, pingErr := client.Ping(ctx)
+		pingMs = time.Since(t0).Milliseconds()
+		if pingErr == nil {
+			tDial = time.Now()
 			conn, err = client.DialTCPPort(ctx, port)
+			dialMs = time.Since(tDial).Milliseconds()
 		}
 	}
 	if err != nil {
+		log.Printf("tailcat dial failed region=%s pingMs=%d dialMs=%d err=%v", regionCodeOf(client.DERPRegion()), pingMs, dialMs, err)
 		// A cancelled or slow request must leave the phone's other streams running.
 		if ctx.Err() != context.Canceled {
 			s.notePresence(id, client, false)
 		}
 		return nil, err
+	}
+	if pinged || dialMs >= 500 {
+		log.Printf("tailcat dial ok region=%s pingMs=%d dialMs=%d", regionCodeOf(client.DERPRegion()), pingMs, dialMs)
 	}
 	client.received()
 	return &accountlessConn{Conn: conn, client: client}, nil
