@@ -61,8 +61,12 @@ class ShizukuShellService : IShizukuShellService.Stub() {
                 pump.join(2_000)
                 val out = text.toString().trimEnd()
                 val exit = process.exitValue()
-                if (exit != 0) "[SHIZUKU_EXIT] code=$exit ${out.lineSequence().firstOrNull().orEmpty().take(200)}".trimEnd()
-                else out
+                when {
+                    exit == 0 -> out
+                    Process.myUid() == ROOT_UID && (exit == 126 || exit == 127 || out.lineSequence().any { launcherFailure(it) != null }) ->
+                        "[SHIZUKU_SHELL]"
+                    else -> "[SHIZUKU_EXIT] code=$exit"
+                }
             }
         } catch (error: Exception) {
             "[SHIZUKU_ERROR] ${error.javaClass.simpleName}"

@@ -120,7 +120,15 @@ final class SurfaceTee implements AutoCloseable {
                 ready.countDown();
             }
         });
-        if (!ready.await(5, TimeUnit.SECONDS)) {
+        boolean initialized;
+        try {
+            initialized = ready.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            close();
+            Thread.currentThread().interrupt();
+            throw interrupted;
+        }
+        if (!initialized) {
             close();
             throw new IllegalStateException("GL tee initialization timed out");
         }

@@ -37,19 +37,22 @@ fun rootStatus(state: RootShell.State): Int = when (state) {
     RootShell.State.UNCHECKED -> R.string.root_unchecked
     RootShell.State.CHECKING -> R.string.root_checking
     RootShell.State.UNAVAILABLE -> R.string.root_not_granted
-    RootShell.State.SHELL_FAILED -> R.string.root_shell_failed
+    RootShell.State.LAUNCHER_FAILED, RootShell.State.SHELL_FAILED, RootShell.State.DROP_FAILED, RootShell.State.EXEC_FAILED -> R.string.root_shell_failed
     RootShell.State.READY -> R.string.root_granted
 }
 
 fun rootError(state: RootShell.State): Int? = when (state) {
     RootShell.State.UNAVAILABLE -> R.string.error_root
+    RootShell.State.LAUNCHER_FAILED -> R.string.error_root_launcher
     RootShell.State.SHELL_FAILED -> R.string.error_root_shell
+    RootShell.State.DROP_FAILED -> R.string.error_root_drop
+    RootShell.State.EXEC_FAILED -> R.string.error_root_exec
     else -> null
 }
 
 fun rootAction(state: RootShell.State): Int = when (state) {
     RootShell.State.CHECKING -> R.string.root_checking
-    RootShell.State.SHELL_FAILED -> R.string.root_retry
+    RootShell.State.LAUNCHER_FAILED, RootShell.State.SHELL_FAILED, RootShell.State.DROP_FAILED, RootShell.State.EXEC_FAILED -> R.string.root_retry
     else -> R.string.action_authorize
 }
 

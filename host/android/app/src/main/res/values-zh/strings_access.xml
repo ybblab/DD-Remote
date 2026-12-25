@@ -115,4 +115,12 @@
     <string name="shizuku_ready">已就绪</string>
     <string name="toast_enable_developer_first">请先在「关于手机」中连点版本号 7 次开启开发者选项</string>
     <string name="toast_open_developer_manually">系统未允许直接跳转，请在设置中打开「开发者选项 › 无线调试」</string>
+    <string name="error_root_launcher">已取得 Root，但未能启动 shell 辅助程序。请重试或改用其他授权方式。</string>
+    <string name="error_root_drop">辅助程序未能安全降权，已停止启动。请改用其他授权方式。</string>
+    <string name="error_root_exec">已切换到 shell 身份，但未能启动系统 shell。请改用其他授权方式。</string>
+    <string name="error_shizuku_service">无法连接 Shizuku 辅助服务。请确认 Shizuku 正在运行后重试。</string>
+    <string name="error_shizuku_shell">Shizuku 辅助服务未能安全启动 Android shell。请改用其他授权方式。</string>
+    <string name="wifi_required_title">请连接 Wi-Fi 以恢复远程控制</string>
+    <string name="wifi_required_desc">通过无线调试重启引擎时需要连接 Wi-Fi。请连接 Wi-Fi 并检查无线调试开关，或改用其他授权方式。</string>
+    <string name="wireless_reconnect_desc">本机已配对。请连接 Wi-Fi 并打开无线调试以重新连接。</string>
 </resources>

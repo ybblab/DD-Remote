@@ -16,7 +16,7 @@ final class PlatformCompat {
     private static final int ALWAYS_UNLOCKED = 1 << 12;
     private static final int OWN_FOCUS = 1 << 14;
 
-    static final String INPUT_INJECTION_DENIED = "INPUT_INJECTION_DENIED: enable USB debugging (security settings) or disable permission monitoring, then restart wireless debugging.";
+    static final String INPUT_INJECTION_DENIED = "INPUT_INJECTION_DENIED: Android refused input on this display";
 
     private PlatformCompat() {}
 

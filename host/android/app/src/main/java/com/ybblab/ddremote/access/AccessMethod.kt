@@ -41,16 +41,6 @@ class Access(context: Context) {
         _method.value = method
     }
 
-    /**
-     * Runs [command] as the shell through the Root or Shizuku way. Null for the debugging ways, which the
-     * app drives through its own ADB client.
-     */
-    fun runPrivileged(command: String, timeoutMs: Long): Boolean? = when (_method.value) {
-        AccessMethod.ROOT -> root.shell(command, timeoutMs)
-        AccessMethod.SHIZUKU -> !shizuku.shell(command, timeoutMs).startsWith("[SHIZUKU_")
-        AccessMethod.WIRELESS, AccessMethod.NETWORK -> null
-    }
-
     private companion object {
         const val KEY_METHOD = "access_method"
     }

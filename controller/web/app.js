@@ -65,7 +65,7 @@
       inputScreenUnavailable: '虚拟屏幕暂时无法操作。请稍等片刻再试。',
       inputAppUnavailable: '当前应用还不能接收远程输入。请等应用打开，或在 Android 设备上检查允许远控的应用。',
       inputIgnored: '虚拟屏幕没有接收这次输入。请等画面更新后再试。',
-      inputDenied: 'Android 系统拒绝了远程输入。请在被控端「开发者选项」开启允许模拟输入的开关（如「USB 调试（安全设置）」「禁止权限监控」或「USB 模拟点击」），再重启无线调试或 Shizuku，或到 DD远程 › 授权方式查看详情。',
+      inputDenied: 'Android 系统拒绝了远程输入。请检查「开发者选项」中的模拟输入权限。若没有此项，请在被控端的 DD远程「授权方式」查看详情。',
       linkPicture: '已连接 Android 设备，正在恢复画面', linkPictureHelp: '设备仍在线，DD远程 会继续尝试接收画面。',
       linkFailed: '连不上这台 Android 设备', linkFailedWhy: '请确认 Android 设备已联网、首页的远程控制已开启。DD远程 会继续在后台重试。',
       linkAttempt: n => n > 1 ? `第 ${n} 次尝试` : '',
@@ -172,7 +172,7 @@
       inputScreenUnavailable: 'The virtual screen is temporarily unavailable for input. Try again in a moment.',
       inputAppUnavailable: 'The current app cannot receive remote input yet. Wait for it to open or check the list of allowed apps on the Android device.',
       inputIgnored: 'The virtual screen did not accept this input. Wait for the picture to update and try again.',
-      inputDenied: 'Android blocked remote input. In Developer options on the Android device, enable the simulated input / security debugging toggle (or disable permission monitoring), then restart Wireless debugging or Shizuku, or check DD-Remote › Authorization.',
+      inputDenied: 'Android blocked remote input. Check Developer options for simulated input. If unavailable, open Authorization in DD-Remote on the Android device.',
       linkPicture: 'Android device connected, recovering the picture', linkPictureHelp: 'The device is online. DD-Remote will keep trying to receive the picture.',
       linkFailed: "Can't reach this Android device", linkFailedWhy: 'Check that the Android device is online and Remote is turned on in its Home screen. DD-Remote keeps trying in the background.',
       linkAttempt: n => n > 1 ? `Attempt ${n}` : '',
@@ -4013,6 +4013,7 @@
     cancelActivePointers();
     imeInput.blur();
     if (nativeKeyboard) tellHost({ type: 'native_keyboard', show: false });
+    flushSoundOutput();
     suspendSoundOutput();
     $('screen-lock-name').textContent = phoneName ? withModel(phoneName, phoneModel) : words.thisPhoneTitle;
     $('screen-lock-error').textContent = '';
@@ -4033,7 +4034,8 @@
     if (!ok) { $('screen-lock-error').textContent = words.unlockFailed; return; }
     screenLocked = false;
     screenLock.hidden = true;
-    if (soundStarted) ensureSoundGraph(true);
+    // A session authenticated while locked hasn't subscribed to audio yet.
+    requestSound();
     pathChanged();
     updateStatusBar();
     $('screen')?.focus({ preventScroll: true });
@@ -4603,8 +4605,13 @@
     soundDecoderStream = -1;
   }
 
-  function resetAudioStream() {
+  function flushSoundOutput() {
     closeSoundDecoder();
+    try { soundNode?.port.postMessage({ type: 'flush' }); } catch (_) {}
+  }
+
+  function resetAudioStream() {
+    flushSoundOutput();
     lastSoundStream = -1;
     lastSoundSeq = -1;
     soundCaptureFailed = false;
@@ -4612,7 +4619,6 @@
     if ($('text-error').textContent === status.textContent) $('text-error').textContent = '';
     status.textContent = '';
     status.hidden = true;
-    try { soundNode?.port.postMessage({ type: 'flush' }); } catch (_) {}
   }
 
   function resetAudioPlayback() {
@@ -4702,9 +4708,7 @@
     const flags = view.getUint8(1), streamId = view.getUint32(2), seq = view.getUint32(6);
     const ptsUs = Number(view.getBigInt64(10));
     if (streamId < lastSoundStream || (streamId === lastSoundStream && seq <= lastSoundSeq)) return;
-    if (streamId > lastSoundStream) {
-      try { soundNode?.port.postMessage({ type: 'flush' }); } catch (_) {}
-    }
+    if (streamId > lastSoundStream) flushSoundOutput();
     lastSoundStream = streamId;
     lastSoundSeq = seq;
     if (!soundNode) return;

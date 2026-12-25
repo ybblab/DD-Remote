@@ -54,6 +54,8 @@ import com.ybblab.ddremote.R
 import com.ybblab.ddremote.RemoteApp
 import com.ybblab.ddremote.RemoteService
 import com.ybblab.ddremote.Sessions
+import com.ybblab.ddremote.access.AccessMethod
+import com.ybblab.ddremote.adb.messageRes
 import com.ybblab.ddremote.tailnet.TailnetState
 import com.ybblab.ddremote.tailnet.TailcatInvitations
 import com.ybblab.ddremote.ui.icons.RemoteIcons
@@ -84,11 +86,10 @@ fun HomeScreen(app: RemoteApp, onOpenSettings: () -> Unit, onAddDevice: () -> Un
     val tailnet by app.tailnet.state.collectAsStateWithLifecycle()
     val starting by app.sessions.starting.collectAsStateWithLifecycle()
     val access by app.accessController.state.collectAsStateWithLifecycle()
-    val engineRunning by app.sessions.engineRunning.collectAsStateWithLifecycle()
     val trustVersion by app.trust.version.collectAsStateWithLifecycle()
     val logVersion by app.connectionLog.version.collectAsStateWithLifecycle()
     val problem by app.sessions.problem.collectAsStateWithLifecycle()
-    val running = remoteEnabled && snapshot.state == RemoteService.State.RUNNING
+    val running = remoteEnabled && snapshot.state == RemoteService.State.RUNNING && snapshot.engineReady
     val online = rememberOnline()
     val devices = remember(trustVersion, snapshot.viewers.size) { app.trust.listDevices() }
     val askNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -170,9 +171,20 @@ fun HomeScreen(app: RemoteApp, onOpenSettings: () -> Unit, onAddDevice: () -> Un
                     pending = when {
                         problem == Sessions.StartProblem.NOTIFICATIONS -> Pending.NOTIFICATIONS
                         problem == Sessions.StartProblem.WIRELESS_OFF -> Pending.WIRELESS_OFF
-                        problem == Sessions.StartProblem.NEEDS_ACCESS || (!starting && !access.ready && !engineRunning) -> Pending.NEEDS_ACCESS
+                        problem == Sessions.StartProblem.WIFI_REQUIRED -> Pending.WIFI_REQUIRED
+                        problem == Sessions.StartProblem.NEEDS_ACCESS -> Pending.NEEDS_ACCESS
+                        problem == null && !starting && !access.ready && !snapshot.engineReady -> Pending.NEEDS_ACCESS
                         problem != null -> Pending.FAILED
                         else -> Pending.STARTING
+                    },
+                    detail = when {
+                        problem == Sessions.StartProblem.SHIZUKU_SERVICE -> R.string.error_shizuku_service
+                        problem == Sessions.StartProblem.SHIZUKU_SHELL -> R.string.error_shizuku_shell
+                        problem != null && problem != Sessions.StartProblem.NEEDS_ACCESS -> null
+                        access.method == AccessMethod.ROOT -> rootError(access.root)
+                        access.method == AccessMethod.WIRELESS -> access.pairingFailure?.messageRes()
+                        access.method == AccessMethod.SHIZUKU && !access.ready -> R.string.error_shizuku
+                        else -> null
                     },
                     name = name,
                     onTurnOff = { toggleRemote(false) },
@@ -426,7 +438,7 @@ private fun DisconnectPill(fill: Color, fg: Color, onClick: () -> Unit) {
     }
 }
 
-private enum class Pending { STARTING, WIRELESS_OFF, NEEDS_ACCESS, FAILED, NOTIFICATIONS }
+private enum class Pending { STARTING, WIRELESS_OFF, WIFI_REQUIRED, NEEDS_ACCESS, FAILED, NOTIFICATIONS }
 
 /**
  * Remote is enabled but not live yet: starting up, waiting for runtime access, or needs retry.
@@ -435,6 +447,7 @@ private enum class Pending { STARTING, WIRELESS_OFF, NEEDS_ACCESS, FAILED, NOTIF
 @Composable
 private fun StatusCard(
     pending: Pending,
+    detail: Int?,
     name: String,
     onTurnOff: () -> Unit,
     onOpenAccess: () -> Unit,
@@ -464,8 +477,9 @@ private fun StatusCard(
             val (title, desc) = when (pending) {
                 Pending.STARTING -> R.string.ui_state_starting to null
                 Pending.WIRELESS_OFF -> R.string.ui_state_wireless_off to R.string.ui_state_wireless_off_desc
-                Pending.NEEDS_ACCESS -> R.string.ui_state_needs_access to R.string.ui_state_needs_access_desc
-                Pending.FAILED -> R.string.ui_state_failed to R.string.ui_state_failed_desc
+                Pending.WIFI_REQUIRED -> R.string.wifi_required_title to R.string.wifi_required_desc
+                Pending.NEEDS_ACCESS -> R.string.ui_state_needs_access to (detail ?: R.string.ui_state_needs_access_desc)
+                Pending.FAILED -> R.string.ui_state_failed to (detail ?: R.string.ui_state_failed_desc)
                 Pending.NOTIFICATIONS -> R.string.ui_state_notifications to R.string.ui_state_notifications_desc
             }
             Text(stringResource(title), style = MaterialTheme.typography.titleLarge, color = Ink.primary, modifier = Modifier.padding(top = 16.dp))
@@ -474,6 +488,7 @@ private fun StatusCard(
             val action = when (pending) {
                 Pending.STARTING -> null
                 Pending.WIRELESS_OFF -> R.string.action_open_wireless_debugging to { openDeveloperOptions(context) }
+                Pending.WIFI_REQUIRED -> R.string.ui_group_access to onOpenAccess
                 Pending.NEEDS_ACCESS -> R.string.ui_fix to onOpenAccess
                 Pending.FAILED -> R.string.ui_retry to onRetry
                 Pending.NOTIFICATIONS -> R.string.ui_state_notifications_fix to onFixNotifications
@@ -483,6 +498,11 @@ private fun StatusCard(
                 modifier = Modifier.padding(top = 16.dp),
                 onClick = action.second,
             )
+            if (pending == Pending.NEEDS_ACCESS || pending == Pending.WIRELESS_OFF || pending == Pending.WIFI_REQUIRED) {
+                Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
+                    ActionText(stringResource(R.string.ui_retry), onClick = onRetry)
+                }
+            }
     }
 }
 
@@ -546,7 +566,7 @@ fun AddDeviceScreen(app: RemoteApp, onBack: () -> Unit) {
     val trustVersion by app.trust.version.collectAsStateWithLifecycle()
     val problem by app.sessions.problem.collectAsStateWithLifecycle()
     val tailcatInvite by app.accountless.invitations.view.collectAsStateWithLifecycle()
-    val running = remoteEnabled && snapshot.state == RemoteService.State.RUNNING
+    val running = remoteEnabled && snapshot.state == RemoteService.State.RUNNING && snapshot.engineReady
     val checkTitle = stringResource(R.string.ui_owner_check_pair)
 
     var pairingView by rememberSaveable { mutableStateOf<PairingView?>(null) }

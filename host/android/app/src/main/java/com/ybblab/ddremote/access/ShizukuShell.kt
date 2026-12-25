@@ -115,14 +115,15 @@ class ShizukuShell(private val context: Context) {
     fun shell(command: String, timeoutMs: Long): String {
         val state = refresh()
         if (!state.ready) return "[SHIZUKU_UNAVAILABLE]"
-        val asShell = if (state.root) "exec ${quote(launcher.absolutePath)} ${quote(command)}" else command
-        return execute(asShell, timeoutMs)
-    }
-
-    private fun execute(command: String, timeoutMs: Long): String {
         return try {
             val remote = bind() ?: return "[SHIZUKU_SERVICE_UNAVAILABLE]"
-            remote.execute(command, timeoutMs)
+            // Check the helper itself after binding. The manager can restart under another UID while we wait.
+            val asShell = when (remote.uid) {
+                SHELL_UID -> command
+                ROOT_UID -> "exec ${quote(launcher.absolutePath)} ${quote(command)}"
+                else -> return "[SHIZUKU_IDENTITY]"
+            }
+            remote.execute(asShell, timeoutMs)
         } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()
             "[SHIZUKU_ERROR] ${error.javaClass.simpleName}"
@@ -148,12 +149,12 @@ class ShizukuShell(private val context: Context) {
         }
         connection = callback
         Shizuku.bindUserService(serviceArgs, callback)
-        if (!latch.await(BIND_TIMEOUT_S, TimeUnit.SECONDS)) { release(); return@synchronized null }
-        service?.takeIf { it.asBinder().isBinderAlive && (it.uid == SHELL_UID || it.uid == ROOT_UID) }.also { if (it == null) release() }
+        if (!latch.await(BIND_TIMEOUT_S, TimeUnit.SECONDS)) return@synchronized null
+        service?.takeIf { it.asBinder().isBinderAlive }
     }
 
     /** Ends the helper process; the engine it started runs on by itself. */
-    fun release() {
+    private fun release() {
         generation.incrementAndGet()
         service = null
         val callback = connection

@@ -4,7 +4,6 @@
 package com.ybblab.ddremote
 
 import android.app.Activity
-import android.app.ActivityOptions
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -397,37 +396,21 @@ class VirtualHomeActivity : Activity() {
 
     private fun launchOnCurrentDisplay(component: ComponentName) {
         if (!app.appPolicy.isPackageAllowed(component.packageName)) return
-        val targetDisplayId = display?.displayId ?: 0
-        if (targetDisplayId > 0 && app.bridge.ready()) {
-            val command = org.json.JSONObject()
-                .put("op", "launch")
-                .put("component", component.flattenToString())
-            runCatching {
-                loader.execute {
-                    val ok = runCatching { app.bridge.call(command).json.optBoolean("ok") }.getOrDefault(false)
-                    if (!ok) runOnUiThread { if (!isDestroyed) startActivityOnDisplay(component, targetDisplayId) }
-                }
-            }.onFailure {
-                startActivityOnDisplay(component, targetDisplayId)
-            }
-            return
+        // Do not retry a rejected engine launch with an unscoped intent. The profile and target
+        // display must be verified by the same engine that enforces the application policy.
+        fun failed() {
+            if (!isDestroyed && !isFinishing) Toast.makeText(this, R.string.start_failed, Toast.LENGTH_SHORT).show()
         }
-        startActivityOnDisplay(component, targetDisplayId)
-    }
-
-    private fun startActivityOnDisplay(component: ComponentName, targetDisplayId: Int) {
-        val launchIntent = Intent(Intent.ACTION_MAIN)
-            .addCategory(Intent.CATEGORY_LAUNCHER)
-            .setComponent(component)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-        val options = ActivityOptions.makeBasic().apply {
-            if (targetDisplayId > 0) setLaunchDisplayId(targetDisplayId)
-        }
+        if ((display?.displayId ?: 0) <= 0 || !app.bridge.ready()) return failed()
+        val command = org.json.JSONObject()
+            .put("op", "launch")
+            .put("component", component.flattenToString())
         runCatching {
-            startActivity(launchIntent, options.toBundle())
-        }.onFailure {
-            Toast.makeText(this, R.string.start_failed, Toast.LENGTH_SHORT).show()
-        }
+            loader.execute {
+                val ok = runCatching { app.bridge.call(command).json.optBoolean("ok") }.getOrDefault(false)
+                if (!ok) runOnUiThread { failed() }
+            }
+        }.onFailure { failed() }
     }
 
     private fun dp(value: Int) = (resources.displayMetrics.density * value).toInt()

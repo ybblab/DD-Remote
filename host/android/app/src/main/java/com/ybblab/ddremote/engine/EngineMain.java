@@ -609,11 +609,12 @@ public final class EngineMain {
                         || (PACKAGE.equals(component.getPackageName()) && (!appDebuggable || !component.getClassName().endsWith(".TestActivity")))) {
                     throw new IllegalArgumentException("invalid activity");
                 }
-                boolean ok = controller.launchActivity(component);
+                VirtualDisplayController.Launch launch = controller.launchActivity(component);
+                boolean ok = launch == VirtualDisplayController.Launch.STARTED;
                 result.put("ok", ok);
-                if (!ok) {
-                    result.put("error", controller.getLastError());
-                } else {
+                if (!ok) result.put("error", controller.getLastError());
+                // Android can accept a launch but put it on the phone instead of the virtual display.
+                if (launch != VirtualDisplayController.Launch.REJECTED) {
                     audio.onTasksChanged();
                     Bundle info = controller.inspect();
                     result.put("leakedToDefaultDisplay", info.getBoolean("leakedToDefaultDisplay"));

@@ -8,6 +8,7 @@ import com.ybblab.ddremote.RemoteInputMethod;
 import android.app.ActivityManager;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
@@ -36,12 +37,14 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -90,6 +93,7 @@ final class VirtualDisplayController {
 
     private Context context;
     private Object virtualDevice;
+    private volatile boolean deviceKeyboard;
     private volatile Object virtualTouchscreen;
     // Volatile so input can check the display without waiting for the controller's lock.
     private volatile VirtualDisplay display;
@@ -189,6 +193,7 @@ final class VirtualDisplayController {
     private volatile String lastLaunchedComponent;
     private Object wakeLock;
     private volatile long lastInteractiveAtMs;
+    private volatile long lastDisplayWakeAtMs;
     private long lastSurfaceRecoveryAtMs = -SURFACE_RECOVERY_INTERVAL_MS;
     private final Object inputLock = new Object();
     /** Counts every input that reaches the display, so a later check can tell whether the user did anything since. */
@@ -392,10 +397,10 @@ final class VirtualDisplayController {
                 return fail("DisplayManager unavailable");
             }
             Pipeline pipe = createPipeline(this.width, this.height);
-            HandlerThread thread = pipe.thread;
-            ImageReader imageReader = pipe.reader;
-            SurfaceTee tee = pipe.tee;
-            Surface displaySurface = pipe.surface;
+            // releaseDisplay owns every resource before the next framework call can fail.
+            frameThread = pipe.thread;
+            reader = pipe.reader;
+            surfaceTee = pipe.tee;
             frames = pipe.store;
 
             int flags = PlatformCompat.virtualDisplayFlags(Build.VERSION.SDK_INT);
@@ -411,34 +416,28 @@ final class VirtualDisplayController {
                 if (vdmDisplay != null) {
                     created = vdmDisplay.display;
                     ownedVirtualDevice = vdmDisplay.virtualDevice;
+                    deviceKeyboard = vdmDisplay.deviceKeyboard;
                 }
             }
             if (created == null) {
                 created = dm.createVirtualDisplay(
                         DISPLAY_NAME, this.width, this.height, density, null, flags, state, mainHandler);
             }
-            if (created == null || created.getDisplay() == null) {
-                closeVirtualDevice(ownedVirtualDevice);
-                if (tee != null) tee.close();
-                imageReader.close();
-                thread.quitSafely();
-                return fail("createVirtualDisplay returned null");
-            }
-            created.setSurface(displaySurface);
-
-            frameThread = thread;
-            reader = imageReader;
-            surfaceTee = tee;
             virtualDevice = ownedVirtualDevice;
             display = created;
             displayState = state;
+            if (created == null || created.getDisplay() == null) {
+                releaseDisplay();
+                return fail("createVirtualDisplay returned null");
+            }
+            created.setSurface(pipe.surface);
             displayId = created.getDisplay().getDisplayId();
             syncActualDisplaySize();
             if (ownedVirtualDevice != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 virtualTouchscreen = tryCreateVirtualTouchscreen(ownedVirtualDevice, displayId, this.width, this.height);
             }
             invalidateAllowedContentCache();
-            if (!keepDisplayInteractive("virtual display created", true)) {
+            if (!prepareDisplay("virtual display created", true)) {
                 releaseDisplay();
                 return fail("virtual display is not interactive");
             }
@@ -455,10 +454,12 @@ final class VirtualDisplayController {
     private static final class VirtualDeviceDisplay {
         final Object virtualDevice;
         final VirtualDisplay display;
+        final boolean deviceKeyboard;
 
-        VirtualDeviceDisplay(Object virtualDevice, VirtualDisplay display) {
+        VirtualDeviceDisplay(Object virtualDevice, VirtualDisplay display, boolean deviceKeyboard) {
             this.virtualDevice = virtualDevice;
             this.display = display;
+            this.deviceKeyboard = deviceKeyboard;
         }
     }
 
@@ -486,6 +487,18 @@ final class VirtualDisplayController {
             Object builder = builderClass.getConstructor().newInstance();
             try { builderClass.getMethod("setName", String.class).invoke(builder, VIRTUAL_DEVICE_NAME); } catch (Throwable ignored) {}
             try { builderClass.getMethod("setLockState", int.class).invoke(builder, LOCK_STATE_ALWAYS_UNLOCKED); } catch (Throwable ignored) {}
+            // On devices with separate IME selection, "ime set" changes the phone keyboard
+            // while the focused virtual display keeps its own input method.
+            boolean deviceKeyboard = false;
+            try {
+                builderClass.getMethod("setInputMethodComponent", ComponentName.class)
+                        .invoke(builder, new ComponentName(HOME.getPackageName(), RemoteInputMethod.class.getName()));
+                deviceKeyboard = true;
+            } catch (NoSuchMethodException unsupported) {
+                // Older frameworks select one keyboard for the whole user.
+            } catch (ReflectiveOperationException denied) {
+                Log.w(TAG, "Could not set the virtual device keyboard", denied);
+            }
             Object params = builderClass.getMethod("build").invoke(builder);
             createdDevice = vdmClass.getMethod("createVirtualDevice", int.class, paramsClass)
                     .invoke(vdm, associationId, params);
@@ -512,7 +525,7 @@ final class VirtualDisplayController {
             }
             Log.i(TAG, "Created VirtualDevice display id=" + createdDisplay.getDisplay().getDisplayId()
                     + " group=" + displayGroupIdOf(createdDisplay.getDisplay()));
-            return new VirtualDeviceDisplay(createdDevice, createdDisplay);
+            return new VirtualDeviceDisplay(createdDevice, createdDisplay, deviceKeyboard);
         } catch (Throwable error) {
             Log.w(TAG, "VirtualDevice display upgrade unavailable; keeping DisplayManager display", error);
             if (createdDisplay != null) {
@@ -526,8 +539,7 @@ final class VirtualDisplayController {
 
     private static int ensureShellCompanionAssociation() {
         try {
-            int userId = (int) android.os.UserHandle.class.getMethod("getIdentifier")
-                    .invoke(android.os.Process.myUserHandle());
+            int userId = DisplayContentInspector.engineUserId();
             int existing = parseShellAssociationId(runCommand("/system/bin/cmd", "companiondevice", "list", String.valueOf(userId)));
             if (existing > 0) return existing;
             runCommand("/system/bin/cmd", "companiondevice", "associate",
@@ -679,7 +691,11 @@ final class VirtualDisplayController {
 
     /** Selects the DD-Remote keyboard off the caller's thread. Called when a controller connects. */
     void selectKeyboardLater() {
-        backWatch.execute(keyboard::select);
+        int id = getDisplayId();
+        if (deviceKeyboard || id <= Display.DEFAULT_DISPLAY) return;
+        backWatch.execute(() -> {
+            if (!deviceKeyboard && id == getDisplayId()) keyboard.select();
+        });
     }
 
     /** Checks now and then, off the input thread, that the owner has not switched the keyboard back meanwhile. */
@@ -692,19 +708,28 @@ final class VirtualDisplayController {
 
     /** Gives the owner's keyboard back. Called when no controller uses the display any more. */
     void releaseKeyboardLater() {
-        backWatch.execute(keyboard::restore);
+        if (!deviceKeyboard) backWatch.execute(keyboard::restore);
     }
 
     void releaseKeyboard() {
-        keyboard.restore();
+        if (!deviceKeyboard) keyboard.restore();
     }
 
-    private static final class Pipeline {
+    private static final class Pipeline implements AutoCloseable {
         HandlerThread thread;
         ImageReader reader;
         FrameLeaseStore<CapturedFrame> store;
         SurfaceTee tee;
         Surface surface;
+
+        @Override public void close() {
+            try { if (tee != null) tee.close(); } catch (Throwable ignored) {}
+            try {
+                if (store != null) store.close();
+                else if (reader != null) reader.close();
+            } catch (Throwable ignored) {}
+            try { if (thread != null) thread.quitSafely(); } catch (Throwable ignored) {}
+        }
     }
 
     private static final class DisplayState extends VirtualDisplay.Callback {
@@ -719,12 +744,29 @@ final class VirtualDisplayController {
     /** The capture side of the display: an image reader (JPEG fallback) fed through the GL tee. */
     private Pipeline createPipeline(int w, int h) {
         Pipeline pipe = new Pipeline();
-        HandlerThread thread = new HandlerThread("RemoteDisplayFrames");
-        thread.start();
-        ImageReader imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4);
-        FrameLeaseStore<CapturedFrame> store = new FrameLeaseStore<>(
-                imageReader::close,
-                err -> Log.w(TAG, "frame close failed", err));
+        try {
+            pipe.reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4);
+            pipe.store = new FrameLeaseStore<>(pipe.reader::close, err -> Log.w(TAG, "frame close failed", err));
+            pipe.thread = new HandlerThread("RemoteDisplayFrames");
+            pipe.thread.start();
+            listenForFrames(pipe.reader, pipe.store, pipe.thread);
+            pipe.surface = pipe.reader.getSurface();
+            try {
+                pipe.tee = new SurfaceTee(w, h, pipe.surface, this::allowedContent);
+                pipe.surface = pipe.tee.getInputSurface();
+            } catch (InterruptedException interrupted) {
+                throw new IllegalStateException("Display setup interrupted", interrupted);
+            } catch (Throwable teeError) {
+                Log.w(TAG, "SurfaceTee unavailable, using direct ImageReader", teeError);
+            }
+            return pipe;
+        } catch (Throwable failure) {
+            pipe.close();
+            throw failure;
+        }
+    }
+
+    private void listenForFrames(ImageReader imageReader, FrameLeaseStore<CapturedFrame> store, HandlerThread thread) {
         imageReader.setOnImageAvailableListener(source -> {
             Image image = null;
             try {
@@ -745,20 +787,6 @@ final class VirtualDisplayController {
                 }
             }
         }, new Handler(thread.getLooper()));
-        SurfaceTee tee = null;
-        Surface surface = imageReader.getSurface();
-        try {
-            tee = new SurfaceTee(w, h, imageReader.getSurface(), this::allowedContent);
-            surface = tee.getInputSurface();
-        } catch (Throwable teeError) {
-            Log.w(TAG, "SurfaceTee unavailable, using direct ImageReader", teeError);
-        }
-        pipe.thread = thread;
-        pipe.reader = imageReader;
-        pipe.store = store;
-        pipe.tee = tee;
-        pipe.surface = surface;
-        return pipe;
     }
 
     /**
@@ -810,11 +838,7 @@ final class VirtualDisplayController {
             lastError = "";
             return true;
         } catch (Throwable t) {
-            if (pipe != null) {
-                try { if (pipe.tee != null) pipe.tee.close(); } catch (Throwable ignored) {}
-                try { pipe.store.close(); } catch (Throwable ignored) {}
-                try { pipe.thread.quitSafely(); } catch (Throwable ignored) {}
-            }
+            if (pipe != null) pipe.close();
             // If display.resize() failed after tearing down h264Encoder, restore streaming on the surviving display.
             if (surfaceTee != null && getDisplayId() > Display.DEFAULT_DISPLAY) {
                 try { setStreamConfig(streamEnabled, h264StreamEnabled); } catch (Throwable ignored) {}
@@ -975,19 +999,19 @@ final class VirtualDisplayController {
         if (getDisplayId() <= Display.DEFAULT_DISPLAY) return false;
         Surface surface = captureSurface();
         boolean lostSurface = surface == null || !surface.isValid();
-        boolean sleeping = isDisplayPaused() || !isInteractiveFast();
+        boolean sleeping = isDisplayPaused() || !isVirtualDisplayOn();
         long now = SystemClock.uptimeMillis();
         if (!lostSurface && !sleeping) {
             // A viewer can watch without sending any input for longer than the lock timeout.
-            if ((streamEnabled || h264StreamEnabled) && now - lastInteractiveAtMs >= WAKE_LOCK_TIMEOUT_MS / 2) {
-                return keepDisplayInteractive("watching");
+            if ((streamEnabled || h264StreamEnabled) && now - lastDisplayWakeAtMs >= WAKE_LOCK_TIMEOUT_MS / 2) {
+                return prepareDisplay("watching", false);
             }
             return true;
         }
         if (!lostSurface && now - lastSurfaceRecoveryAtMs < SURFACE_RECOVERY_INTERVAL_MS) {
             // Surface callbacks can lag a power transition. Avoid tearing down live tasks
             // or reattaching the same surface again while the previous change settles.
-            return keepDisplayInteractive("display settling", true);
+            return prepareDisplay("display settling", true);
         }
         return keepSurfaceAttached("capture recovery", sleeping);
     }
@@ -1017,14 +1041,14 @@ final class VirtualDisplayController {
                 if (!resize(width, height, density)) return false;
             } else {
                 // Wake first so a routine power transition need not detach the surface.
-                if (forceWake && hasIndependentDisplayGroup()) keepDisplayInteractive(reason, true);
+                if (forceWake && hasIndependentDisplayGroup()) prepareDisplay(reason, true);
                 // DisplayManager ignores assigning the same Surface. Rebind only a stalled isolated display.
                 if (isDisplayPaused() && hasIndependentDisplayGroup() && display.getSurface() == target) {
                     display.setSurface(null);
                 }
                 display.setSurface(target);
             }
-            if (!isInteractiveFast() && !keepDisplayInteractive(reason, true)) {
+            if (!isVirtualDisplayOn() && !prepareDisplay(reason, true)) {
                 return fail("virtual display is not interactive");
             }
             requestKeyFrame();
@@ -1034,10 +1058,6 @@ final class VirtualDisplayController {
         } catch (Throwable t) {
             return fail(reason + ": " + safeMessage(t));
         }
-    }
-
-    synchronized boolean ensureInteractive() {
-        return getDisplayId() > Display.DEFAULT_DISPLAY && keepDisplayInteractive("ensureInteractive");
     }
 
     /** Brings an app's task on the virtual display to the front; reopens the app if the task cannot be moved. */
@@ -1051,7 +1071,7 @@ final class VirtualDisplayController {
             Log.w(TAG, "could not move the task to the front", t);
         }
         try {
-            return launchActivity(component);
+            return launchActivity(component) == Launch.STARTED;
         } catch (Throwable t) {
             return fail(safeMessage(t));
         }
@@ -1060,28 +1080,32 @@ final class VirtualDisplayController {
     private boolean acceptsInteractiveDisplay(int id) {
         if (id <= Display.DEFAULT_DISPLAY) return fail("virtual display unavailable");
         inputSerial++;
-        return keepDisplayInteractive("open task") || fail("virtual display is not interactive");
+        return prepareDisplay("open task", false) || fail("virtual display is not interactive");
     }
 
     boolean launchHome() throws Exception {
-        return launchActivity(HOME);
+        return launchActivity(HOME) == Launch.STARTED;
     }
 
-    boolean launchActivity(ComponentName component) throws Exception {
+    enum Launch { REJECTED, UNCONFIRMED, STARTED }
+
+    Launch launchActivity(ComponentName component) throws Exception {
         if (!component.equals(HOME) && !allowedPackages.contains(component.getPackageName())) {
-            return fail("app_not_allowed");
+            fail("app_not_allowed");
+            return Launch.REJECTED;
         }
         int id = getDisplayId();
         if (id <= Display.DEFAULT_DISPLAY) {
             throw new IllegalStateException("virtual display unavailable");
         }
-        if (!keepDisplayInteractive("launch")) {
+        if (!prepareDisplay("launch", false)) {
             throw new IllegalStateException("virtual display is not interactive");
         }
-        Process process = new ProcessBuilder(
-                "/system/bin/am", "start",
-                "--display", String.valueOf(id),
-                "-n", component.flattenToString())
+        // Pin the launch to the host profile and send the same explicit MAIN intent as a launcher.
+        // An unqualified start may bring up a profile chooser when a cloned app is installed.
+        int user = DisplayContentInspector.engineUserId();
+        boolean launcher = !HOME.getPackageName().equals(component.getPackageName());
+        Process process = launchCommand(user, id, component.flattenToString(), launcher)
                 .redirectErrorStream(true)
                 .start();
         if (!process.waitFor(8, TimeUnit.SECONDS)) {
@@ -1092,34 +1116,76 @@ final class VirtualDisplayController {
         try (InputStream input = process.getInputStream()) {
             output = new String(input.readNBytes(8192), StandardCharsets.UTF_8);
         }
-        int exit = process.exitValue();
-        boolean ok = exit == 0 && !output.contains("Error:");
-        if (ok) {
-            lastLaunchedComponent = component.flattenToShortString();
-            invalidateAllowedContentCache();
-        } else {
-            lastError = "Android could not start the selected activity";
+        invalidateAllowedContentCache();
+        if (process.exitValue() != 0 || output.contains("Error:")) {
+            fail("Android could not start the selected activity");
+            return Launch.REJECTED;
         }
-        return ok;
+        lastLaunchedComponent = component.flattenToShortString();
+        // Internal activities are explicit, protected targets. Home can still be waiting for the lock
+        // transition to finish and must not make the server release the display while it settles.
+        if (!launcher) return Launch.STARTED;
+        // am also exits successfully for a resolver, or when a task stayed on a different display.
+        long deadline = SystemClock.uptimeMillis() + 1000L;
+        do {
+            if (id != getDisplayId()) {
+                fail("virtual display unavailable");
+                return Launch.UNCONFIRMED;
+            }
+            ComponentName top = DisplayContentInspector.allowedForeground(
+                    id, allowedPackages, HOME, permissionControllerPackage());
+            if (top != null && top.getPackageName().equals(permissionControllerPackage())) {
+                // Only accept an Android permission prompt backed by the requested app.
+                top = DisplayContentInspector.allowedForeground(
+                        id, Set.of(component.getPackageName()), HOME, permissionControllerPackage());
+            }
+            if (top != null && launchReachedTarget(component.getPackageName(), top.getPackageName(),
+                    permissionControllerPackage())) {
+                invalidateAllowedContentCache();
+                return Launch.STARTED;
+            }
+            SystemClock.sleep(40);
+        } while (SystemClock.uptimeMillis() < deadline);
+        fail("Android could not start the selected activity");
+        return Launch.UNCONFIRMED;
     }
 
-    Bundle inspect() {
-        int id = getDisplayId();
-        DisplayContentInspector.Snapshot snap = DisplayContentInspector.inspect(id);
-        boolean leaked = false;
+    static ProcessBuilder launchCommand(int user, int display, String component, boolean launcher) {
+        if (user < 0 || display <= Display.DEFAULT_DISPLAY) throw new IllegalArgumentException("invalid launch target");
+        ProcessBuilder command = new ProcessBuilder("/system/bin/am", "start",
+                "--user", String.valueOf(user), "--display", String.valueOf(display), "-n", component);
+        if (launcher) {
+            Collections.addAll(command.command(), "-a", Intent.ACTION_MAIN, "-c", Intent.CATEGORY_LAUNCHER,
+                    "-f", String.valueOf(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
+        }
+        return command;
+    }
+
+    static boolean launchReachedTarget(String pkg, String topPkg, String permissionController) {
+        // A launcher alias can redirect to another activity in the same package.
+        return pkg.equals(topPkg) || (permissionController != null && permissionController.equals(topPkg));
+    }
+
+    static boolean leakedToDefaultDisplay(DisplayContentInspector.Snapshot snap, String lastLaunchedComponent) {
         if (snap.querySucceeded && lastLaunchedComponent != null) {
             String launchedPkg = packageOf(lastLaunchedComponent);
             if (snap.defaultTopComponent != null
                     && snap.defaultTopComponent.equals(lastLaunchedComponent)
                     && !lastLaunchedComponent.equals(snap.topComponent)) {
-                leaked = true;
+                return true;
             } else if (launchedPkg != null
                     && !launchedPkg.equals("com.ybblab.ddremote")
                     && launchedPkg.equals(snap.defaultTopPackage)
                     && !launchedPkg.equals(snap.topPackage)) {
-                leaked = true;
+                return true;
             }
         }
+        return false;
+    }
+
+    Bundle inspect() {
+        int id = getDisplayId();
+        DisplayContentInspector.Snapshot snap = DisplayContentInspector.inspect(id);
         Bundle b = new Bundle();
         b.putInt("displayId", id);
         b.putString("status", status);
@@ -1131,7 +1197,7 @@ final class VirtualDisplayController {
         b.putInt("activityCount", snap.activityCount);
         b.putString("topComponent", snap.topComponent);
         b.putString("defaultTopComponent", snap.defaultTopComponent);
-        b.putBoolean("leakedToDefaultDisplay", leaked);
+        b.putBoolean("leakedToDefaultDisplay", leakedToDefaultDisplay(snap, lastLaunchedComponent));
         b.putLong("frameAtMs", latestFrameAtMs);
         return b;
     }
@@ -1483,7 +1549,7 @@ final class VirtualDisplayController {
         if (ime == null) return RemoteInputMethod.NO_TARGET;
         int result = sendToKeyboard(ime, id, text, composing);
         if (result != RemoteInputMethod.NO_TARGET) return result;
-        boolean wasSelected = keyboard.selected();
+        boolean wasSelected = deviceKeyboard || keyboard.selected();
         if (!wasSelected && !keyboard.select()) return RemoteInputMethod.NO_TARGET;
         long deadline = SystemClock.uptimeMillis() + (wasSelected ? KEYBOARD_SETTLE_MS : KEYBOARD_CONNECT_MS);
         while (SystemClock.uptimeMillis() < deadline) {
@@ -1551,6 +1617,7 @@ final class VirtualDisplayController {
     private synchronized boolean releaseDisplay() {
         releaseWakeLock();
         lastInteractiveAtMs = 0L;
+        lastDisplayWakeAtMs = 0L;
         lastSurfaceRecoveryAtMs = -SURFACE_RECOVERY_INTERVAL_MS;
         try {
             if (display != null) display.setSurface(null);
@@ -1565,6 +1632,7 @@ final class VirtualDisplayController {
         }
         closeVirtualDevice(virtualDevice);
         virtualDevice = null;
+        deviceKeyboard = false;
         invalidateAllowedContentCache();
         try {
             if (h264Encoder != null) h264Encoder.close();
@@ -1606,7 +1674,7 @@ final class VirtualDisplayController {
         inputUid = -1;
         // Policy-consumed DOWN can return success. Check before injection, without replaying taps.
         boolean wake = gestureStart && !isInteractiveFast();
-        if (!keepDisplayInteractive("input", wake)) return fail("virtual display is not interactive");
+        if (!keepAwake("input", wake, DisplayUse.INPUT)) return fail("virtual display is not interactive");
         ComponentName foreground = DisplayContentInspector.allowedForeground(
                 targetDisplayId, allowedPackages, HOME, permissionControllerPackage());
         if (foreground == null) return fail("app_not_allowed");
@@ -1619,11 +1687,21 @@ final class VirtualDisplayController {
         }
     }
 
-    private boolean keepDisplayInteractive(String reason) {
-        return keepDisplayInteractive(reason, false);
+    // An independent display can still render while global interactivity blocks input on a locked phone.
+    // An input failure must never cause display_health to tear down the viewer's running tasks.
+    enum DisplayUse {
+        CONTENT, INPUT;
+
+        boolean ready(boolean displayOn, BooleanSupplier inputInteractive) {
+            return displayOn && (this == CONTENT || inputInteractive.getAsBoolean());
+        }
     }
 
-    private boolean keepDisplayInteractive(String reason, boolean forceWake) {
+    private boolean prepareDisplay(String reason, boolean forceWake) {
+        return keepAwake(reason, forceWake, DisplayUse.CONTENT);
+    }
+
+    private boolean keepAwake(String reason, boolean forceWake, DisplayUse use) {
         if (displayId <= Display.DEFAULT_DISPLAY) return false;
         try {
             Object pm = resolveContext().getSystemService(Context.POWER_SERVICE);
@@ -1634,10 +1712,12 @@ final class VirtualDisplayController {
                 return isVirtualDisplayOn();
             }
             long now = SystemClock.uptimeMillis();
-            if (!forceWake && lastInteractiveAtMs != 0L && now - lastInteractiveAtMs < INTERACTIVE_REUSE_MS) return true;
-            if (!forceWake && isDisplayInteractive(pm)) {
+            if (use == DisplayUse.INPUT && !forceWake && lastInteractiveAtMs != 0L
+                    && now - lastInteractiveAtMs < INTERACTIVE_REUSE_MS) return true;
+            BooleanSupplier inputInteractive = () -> isInputInteractive(pm);
+            if (!forceWake && use.ready(isVirtualDisplayOn(), inputInteractive)) {
                 refreshWakeLock(pm);
-                lastInteractiveAtMs = SystemClock.uptimeMillis();
+                if (use == DisplayUse.INPUT) lastInteractiveAtMs = SystemClock.uptimeMillis();
                 return true;
             }
             // Re-acquiring an already-held non-ref-counted WakeLock only resets its client timeout without
@@ -1647,27 +1727,25 @@ final class VirtualDisplayController {
                 releaseWakeLock();
                 refreshWakeLock(pm);
                 if (forceWake && i == 0) {
-                    // Android 13 (API 33) lacks PowerManager.isInteractive(int), so isDisplayInteractive falls
-                    // back to isVirtualDisplayOn() which may already read true while the PowerGroup is asleep.
-                    // Always poke wakeUp + userActivity on a forced wake before trusting the check.
+                    // The display can report ON before the power group has settled after a lock.
                     wakeDisplayGroup(pm);
                     reportUserActivity();
                     SystemClock.sleep(INTERACTIVE_SETTLE_MS);
                 }
-                if (isDisplayInteractive(pm)) {
-                    lastInteractiveAtMs = SystemClock.uptimeMillis();
+                if (use.ready(isVirtualDisplayOn(), inputInteractive)) {
+                    if (use == DisplayUse.INPUT) lastInteractiveAtMs = SystemClock.uptimeMillis();
                     return true;
                 }
                 wakeDisplayGroup(pm);
                 reportUserActivity();
                 SystemClock.sleep(INTERACTIVE_SETTLE_MS);
             }
-            if (isDisplayInteractive(pm)) {
-                lastInteractiveAtMs = SystemClock.uptimeMillis();
+            if (use.ready(isVirtualDisplayOn(), inputInteractive)) {
+                if (use == DisplayUse.INPUT) lastInteractiveAtMs = SystemClock.uptimeMillis();
                 return true;
             }
         } catch (Throwable t) {
-            Log.w(TAG, "keepDisplayInteractive(" + reason + ") failed: " + safeMessage(t));
+            Log.w(TAG, "keepAwake(" + reason + ") failed: " + safeMessage(t));
         }
         return false;
     }
@@ -1675,7 +1753,7 @@ final class VirtualDisplayController {
     private boolean isInteractiveFast() {
         try {
             Object pm = resolveContext().getSystemService(Context.POWER_SERVICE);
-            return hasIndependentDisplayGroup() ? isDisplayInteractive(pm) : isVirtualDisplayOn();
+            return isVirtualDisplayOn() && (!hasIndependentDisplayGroup() || isInputInteractive(pm));
         } catch (Throwable t) {
             return false;
         }
@@ -1709,6 +1787,7 @@ final class VirtualDisplayController {
     }
 
     private void refreshWakeLock(Object pm) {
+        lastDisplayWakeAtMs = SystemClock.uptimeMillis();
         try {
             if (wakeLock == null) {
                 Method newWakeLock = pm.getClass().getMethod("newWakeLock", int.class, String.class, int.class);
@@ -1735,9 +1814,8 @@ final class VirtualDisplayController {
         }
     }
 
-    private boolean isDisplayInteractive(Object pm) {
+    private boolean isInputInteractive(Object pm) {
         try {
-            if (!isVirtualDisplayOn()) return false;
             if (virtualTouchscreen == null && Build.VERSION.SDK_INT < 36
                     && !((android.os.PowerManager) pm).isInteractive()) return false;
             if (Build.VERSION.SDK_INT < 34) return true;
@@ -1745,7 +1823,7 @@ final class VirtualDisplayController {
         } catch (Throwable ignored) {
             // Before API 34 InputManager gates injected touch on global interactivity.
             // An awake independent display group contributes to that state.
-            return isVirtualDisplayOn() && ((android.os.PowerManager) pm).isInteractive();
+            return ((android.os.PowerManager) pm).isInteractive();
         }
     }
 
@@ -1933,7 +2011,7 @@ final class VirtualDisplayController {
     private boolean refreshAfterTouchRefusal() {
         // The virtual display may still report interactive after Android has stopped dispatching to it.
         lastInteractiveAtMs = 0L;
-        return keepDisplayInteractive("touch-retry", true);
+        return keepAwake("touch-retry", true, DisplayUse.INPUT);
     }
 
     private void injectInputEventWithRetry(InputEvent event, int mode) throws Exception {

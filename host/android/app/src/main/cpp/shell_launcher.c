@@ -46,19 +46,26 @@ static bool has_shell_ids(void) {
 int main(int argc, char **argv) {
     if (argc != 2) return 1;
     if (geteuid() == 0) {
-        // Best-effort immediate SELinux transition to u:r:shell:s0 before dropping privileges and setting
-        // NO_NEW_PRIVS; using /proc/self/attr/exec with NO_NEW_PRIVS causes EACCES on kernels without nnp_transition.
+        // The shell domain cannot change supplementary groups or set IDs. Finish those
+        // operations first, then enter the shell domain before NO_NEW_PRIVS and exec.
         int attr_fd = open("/proc/self/attr/current", O_WRONLY | O_CLOEXEC);
-        if (attr_fd >= 0) {
-            (void) write(attr_fd, SHELL_SECONTEXT, sizeof(SHELL_SECONTEXT));
-            close(attr_fd);
+        if (attr_fd < 0) {
+            perror("remote shell: switch identity");
+            return 1;
         }
         if (setgroups(SHELL_GROUP_COUNT, shell_groups) != 0 ||
             setresgid(SHELL_ID, SHELL_ID, SHELL_ID) != 0 ||
             setresuid(SHELL_ID, SHELL_ID, SHELL_ID) != 0) {
             perror("remote shell: switch identity");
+            close(attr_fd);
             return 1;
         }
+        if (write(attr_fd, SHELL_SECONTEXT, sizeof(SHELL_SECONTEXT)) != sizeof(SHELL_SECONTEXT)) {
+            perror("remote shell: switch identity");
+            close(attr_fd);
+            return 1;
+        }
+        close(attr_fd);
     }
     if (!has_shell_ids() || !has_shell_groups()) {
         fputs("remote shell: unexpected user or groups\n", stderr);

@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicReference
  * Uses the root manager once per command. The engine is started only after switching to the shell identity.
  */
 class RootShell(context: Context) {
-    enum class State { UNCHECKED, CHECKING, UNAVAILABLE, SHELL_FAILED, READY }
+    enum class State { UNCHECKED, CHECKING, UNAVAILABLE, LAUNCHER_FAILED, SHELL_FAILED, DROP_FAILED, EXEC_FAILED, READY }
 
     private val prefs = context.getSharedPreferences("remote_settings", Context.MODE_PRIVATE)
     private val launcher = File(context.applicationInfo.nativeLibraryDir, "libremote_shell.so")
@@ -55,8 +55,9 @@ class RootShell(context: Context) {
             process.inputStream.bufferedReader().useLines { lines ->
                 lines.forEach { line ->
                     when (line.trim()) {
-                        ROOT_GRANTED -> observed.compareAndSet(State.UNAVAILABLE, State.SHELL_FAILED)
-                        SHELL_READY -> observed.compareAndSet(State.SHELL_FAILED, State.READY)
+                        ROOT_GRANTED -> observed.compareAndSet(State.UNAVAILABLE, State.LAUNCHER_FAILED)
+                        SHELL_READY -> observed.compareAndSet(State.LAUNCHER_FAILED, State.READY)
+                        else -> launcherFailure(line)?.let { observed.compareAndSet(State.LAUNCHER_FAILED, it) }
                     }
                 }
             }
@@ -96,4 +97,13 @@ class RootShell(context: Context) {
         const val SHELL_READY = "__REMOTE_SHELL_READY__"
         const val AUTH_TIMEOUT_MS = 30_000L
     }
+}
+
+/** Only recognize diagnostics emitted by the native launcher. Never surface command output or paths. */
+internal fun launcherFailure(line: String): RootShell.State? = when {
+    line.startsWith("remote shell: switch identity:") || line == "remote shell: unexpected user or groups" ->
+        RootShell.State.SHELL_FAILED
+    line.startsWith("remote shell: drop privileges:") -> RootShell.State.DROP_FAILED
+    line.startsWith("remote shell: start shell:") -> RootShell.State.EXEC_FAILED
+    else -> null
 }

@@ -4,9 +4,12 @@
 package com.ybblab.ddremote;
 
 import android.inputmethodservice.InputMethodService;
+import android.os.IBinder;
 import android.text.InputType;
+import android.util.Log;
 import android.view.Display;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputBinding;
 import android.view.inputmethod.InputConnection;
@@ -58,6 +61,23 @@ public final class RemoteInputMethod extends InputMethodService {
 
     private static volatile Target target;
     private static final Set<ShowListener> showListeners = new CopyOnWriteArraySet<>();
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public AbstractInputMethodImpl onCreateInputMethodInterface() {
+        return new InputMethodImpl() {
+            @Override
+            public void attachToken(IBinder token) {
+                try {
+                    super.attachToken(token);
+                } catch (WindowManager.InvalidDisplayException removed) {
+                    // An engine exit removes its display before Android finishes binding the IME.
+                    // Discard this binding. The next display gets its own window and connection.
+                    Log.w("RemoteInputMethod", "Display removed while attaching input method", removed);
+                }
+            }
+        };
+    }
 
     interface ShowListener {
         void onShow(int displayId, String packageName);

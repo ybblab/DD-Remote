@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.ybblab.ddremote.access.AccessMethod
+import com.ybblab.ddremote.adb.AirModePairingManager.PairingState
+import com.ybblab.ddremote.adb.AirPairingFailure
 import com.ybblab.ddremote.adb.NetworkAdb
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -16,7 +18,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Coordinates the remote session behind an explicit owner-controlled master switch.
@@ -32,7 +37,14 @@ class Sessions(private val app: RemoteApp) {
     )
 
     /** Why a start did not go ahead. NOTIFICATIONS: remote needs its notifications (see [NotificationGate]). */
-    enum class StartProblem { WIRELESS_OFF, NEEDS_ACCESS, ENGINE, NOTIFICATIONS }
+    enum class StartProblem {
+        WIRELESS_OFF, WIFI_REQUIRED, NEEDS_ACCESS, ENGINE, ENGINE_TIMEOUT, SHIZUKU_SERVICE, SHIZUKU_SHELL, NOTIFICATIONS,
+    }
+
+    // A binder re-offer and an engine launch must never share and then independently release a Shizuku helper.
+    private val shellLock = Mutex()
+    private val retryRequested = AtomicBoolean()
+    internal fun takeEngineRetry(): Boolean = retryRequested.getAndSet(false)
 
     private val prefs = app.getSharedPreferences(RemoteService.PREFS, Context.MODE_PRIVATE)
     private val _enabled = MutableStateFlow(prefs.getBoolean(KEY_USER_ENABLED, false))
@@ -57,6 +69,7 @@ class Sessions(private val app: RemoteApp) {
         if (_enabled.value == on && (!on || RemoteService.state == RemoteService.State.RUNNING)) return
         val newlyEnabled = on && !_enabled.value
         prefs.edit().putBoolean(KEY_USER_ENABLED, on).apply()
+        retryRequested.set(false)
         _enabled.value = on
         _problem.value = null
         if (on) {
@@ -84,6 +97,7 @@ class Sessions(private val app: RemoteApp) {
     internal fun markDisabledFromNotification() {
         app.lan.setEnabled(false)
         prefs.edit().putBoolean(KEY_USER_ENABLED, false).apply()
+        retryRequested.set(false)
         _enabled.value = false
         _problem.value = null
         _starting.value = false
@@ -105,7 +119,14 @@ class Sessions(private val app: RemoteApp) {
         val now = android.os.SystemClock.elapsedRealtime()
         if (!app.bridge.ready() && now - lastReofferAt > REOFFER_MS && app.accessController.state.value.ready) {
             lastReofferAt = now
-            app.scope.launch(Dispatchers.IO) { runAsShell(EngineLaunch.reofferCommand()) }
+            app.scope.launch(Dispatchers.IO) {
+                if (!shellLock.tryLock()) return@launch
+                try {
+                    if (_enabled.value && !app.bridge.ready()) runAsShell(app.access.method.value, EngineLaunch.reofferCommand())
+                } finally {
+                    shellLock.unlock()
+                }
+            }
         }
         keepOn()
     }
@@ -129,7 +150,7 @@ class Sessions(private val app: RemoteApp) {
         if (state == RemoteService.State.RUNNING || state == RemoteService.State.STARTING) {
             if (state == RemoteService.State.RUNNING) failures = 0
             // A session waiting for its engine keeps saying why; the service retries the engine itself.
-            if (state == RemoteService.State.RUNNING || app.bridge.ready()) _problem.value = null
+            if (app.bridge.ready()) _problem.value = null
             return
         }
         val now = android.os.SystemClock.elapsedRealtime()
@@ -148,9 +169,10 @@ class Sessions(private val app: RemoteApp) {
     fun retry() {
         if (!_enabled.value) return
         nextTryAt = 0L
-        if (RemoteService.state == RemoteService.State.STARTING && !app.bridge.ready()) {
-            // The session is up and waiting for its engine: the owner asked to try the engine again now.
-            if (app.setupDone && app.lock.isSet.value) app.scope.launch { start() }
+        if ((RemoteService.state == RemoteService.State.STARTING || RemoteService.state == RemoteService.State.RUNNING) &&
+            !app.bridge.ready() && app.setupDone && app.lock.isSet.value && NotificationGate.ready(app)) {
+            // The service already owns launch/recovery. Skip its backoff without restarting it or the tunnels.
+            retryRequested.set(true)
             return
         }
         keepOn()
@@ -183,18 +205,7 @@ class Sessions(private val app: RemoteApp) {
     private suspend fun tryStart(): StartProblem? {
         try {
             if (app.tailnet.enabled) app.tailnet.start()
-            val problem = withContext(Dispatchers.IO) {
-                if (!launchEngine()) {
-                    val wirelessOff = app.access.method.value == AccessMethod.WIRELESS &&
-                        app.pairingManager.isWirelessDebuggingEnabled() == false
-                    return@withContext if (wirelessOff) StartProblem.WIRELESS_OFF else StartProblem.NEEDS_ACCESS
-                }
-                repeat(40) {
-                    if (app.bridge.ready()) return@withContext null
-                    Thread.sleep(150)
-                }
-                if (app.bridge.ready()) null else StartProblem.ENGINE
-            }
+            val problem = launchEngine(waitForBinder = true)
             if (!_enabled.value) return problem
             // Start the session even without the engine: the server and tunnels let paired controllers find this
             // phone and tell why there is no picture, and the service keeps trying to start the engine.
@@ -221,31 +232,54 @@ class Sessions(private val app: RemoteApp) {
         app.scope.launch(Dispatchers.IO) { RemoteService.disconnect(sessionId); poll() }
     }
 
-    internal suspend fun launchEngine(): Boolean = app.bridge.ready() ||
-        runAsShell(
-            EngineLaunch.startCommand(
+    /** Only the update/boot receiver leaves binder verification to the service to finish its broadcast promptly. */
+    internal suspend fun launchEngine(waitForBinder: Boolean = false): StartProblem? = withContext(Dispatchers.IO) {
+        if (!waitForBinder && shellLock.isLocked) return@withContext null
+        shellLock.withLock {
+            if (!_enabled.value || app.bridge.ready()) return@withLock null
+            val method = app.access.method.value
+            val command = EngineLaunch.startCommand(
                 app.applicationInfo.sourceDir,
                 app.applicationInfo.uid,
-                requireDevSettings = app.access.method.value != AccessMethod.ROOT && app.access.method.value != AccessMethod.SHIZUKU,
+                requireDevSettings = method != AccessMethod.ROOT && method != AccessMethod.SHIZUKU,
             )
-        )
-
-    /** Runs [command] as the shell through the chosen way; false when that way is not ready. */
-    private suspend fun runAsShell(command: String): Boolean = withContext(Dispatchers.IO) {
-        app.access.runPrivileged(command, 15_000L)?.let { return@withContext it }
-        when (app.access.method.value) {
-            AccessMethod.WIRELESS -> {
-                if (!app.pairingManager.isShellReady && app.pairingManager.isPreviouslyPaired) {
-                    app.pairingManager.reconnect(false)
-                    val deadline = System.currentTimeMillis() + 10_000L
-                    while (!app.pairingManager.isShellReady && System.currentTimeMillis() < deadline) {
-                        kotlinx.coroutines.delay(150L)
-                    }
-                }
-                app.pairingManager.isShellReady && !app.pairingManager.shell(command, 15_000L).contains("[ADB_")
+            val failure = runAsShell(method, command)
+            if (failure != null || !waitForBinder) return@withLock failure
+            repeat(40) {
+                if (app.bridge.ready() || !_enabled.value) return@withLock null
+                kotlinx.coroutines.delay(150L)
             }
-            else -> app.networkAdb.use(onShell = { client -> client.shell(command) }) is NetworkAdb.Result.Ready
+            if (app.bridge.ready()) null else StartProblem.ENGINE_TIMEOUT
         }
+    }
+
+    internal fun reportEngineFailure(problem: StartProblem) {
+        if (_enabled.value && !app.bridge.ready() && _problem.value != StartProblem.NOTIFICATIONS) {
+            _problem.value = problem
+        }
+    }
+
+    private suspend fun runAsShell(method: AccessMethod, command: String): StartProblem? = when (method) {
+        AccessMethod.ROOT -> when {
+            app.access.root.shell(command, 15_000L) -> null
+            app.access.root.ready -> StartProblem.ENGINE
+            else -> StartProblem.NEEDS_ACCESS
+        }
+        AccessMethod.SHIZUKU -> shizukuFailure(app.access.shizuku.shell(command, 15_000L))
+        AccessMethod.WIRELESS -> {
+            val adb = app.pairingManager
+            if (!adb.isShellReady && adb.isPreviouslyPaired && adb.reconnect(false)) {
+                val deadline = android.os.SystemClock.elapsedRealtime() + 10_000L
+                while (!adb.isShellReady && adb.state.value == PairingState.CONNECTING &&
+                    android.os.SystemClock.elapsedRealtime() < deadline) {
+                    kotlinx.coroutines.delay(150L)
+                }
+            }
+            if (adb.isShellReady && !adb.shell(command, 15_000L).contains("[ADB_")) null
+            else wirelessFailure(adb.failure.value, adb.isWirelessDebuggingEnabled())
+        }
+        AccessMethod.NETWORK -> if (app.networkAdb.use(onShell = { client -> client.shell(command) }) is NetworkAdb.Result.Ready)
+            null else StartProblem.NEEDS_ACCESS
     }
 
     /** A single-use pairing code for a DD-Remote client, paired with this phone's short public-key check code. */
@@ -281,4 +315,19 @@ class Sessions(private val app: RemoteApp) {
         const val REOFFER_MS = 5_000L
         const val RETRY_MS = 10_000L
     }
+}
+
+internal fun wirelessFailure(reason: AirPairingFailure?, enabled: Boolean?): Sessions.StartProblem = when {
+    reason == AirPairingFailure.PAIRING_REQUIRED -> Sessions.StartProblem.NEEDS_ACCESS
+    reason == AirPairingFailure.WIFI_UNAVAILABLE -> Sessions.StartProblem.WIFI_REQUIRED
+    enabled == false || reason == AirPairingFailure.WIRELESS_DEBUGGING_OFF -> Sessions.StartProblem.WIRELESS_OFF
+    else -> Sessions.StartProblem.NEEDS_ACCESS
+}
+
+internal fun shizukuFailure(result: String): Sessions.StartProblem? = when {
+    !result.startsWith("[SHIZUKU_") -> null
+    result.startsWith("[SHIZUKU_UNAVAILABLE]") -> Sessions.StartProblem.NEEDS_ACCESS
+    result.startsWith("[SHIZUKU_SHELL]") -> Sessions.StartProblem.SHIZUKU_SHELL
+    result.startsWith("[SHIZUKU_EXIT]") -> Sessions.StartProblem.ENGINE
+    else -> Sessions.StartProblem.SHIZUKU_SERVICE
 }

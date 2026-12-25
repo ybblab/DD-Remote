@@ -42,7 +42,7 @@ class AccessController(
         val pairingFailure: AirPairingFailure? = null,
         val problem: Problem? = null,
         val method: AccessMethod = AccessMethod.WIRELESS,
-        /** The chosen way can start the engine: paired, the port answers, root granted, or Shizuku allowed. */
+        /** The chosen way can start the engine. Stored wireless trust alone does not imply a live shell. */
         val ready: Boolean = false,
         val shizuku: ShizukuState = ShizukuState(),
         val root: RootShell.State = RootShell.State.UNCHECKED,
@@ -65,7 +65,7 @@ class AccessController(
         env, pairing.state, pairing.failure, problem, combine(networkAdb.savedPort, networkCheck, ::Pair),
     ) { e, pairingState, failure, p, (port, check) ->
         val ready = when (e.method) {
-            AccessMethod.WIRELESS -> e.trust == PairingTrustState.PAIRED
+            AccessMethod.WIRELESS -> wirelessReady(e.trust, pairingState)
             AccessMethod.NETWORK -> !check.pending && (check.result is NetworkAdb.Result.Ready || (check.result == null && port != null))
             AccessMethod.ROOT -> e.root == RootShell.State.READY || (e.root == RootShell.State.UNCHECKED && access.root.wasReady)
             AccessMethod.SHIZUKU -> e.shizuku.ready
@@ -84,7 +84,7 @@ class AccessController(
             _networkCheck.value = NetworkCheck()
         }
         when (method) {
-            AccessMethod.WIRELESS -> Unit
+            AccessMethod.WIRELESS -> refresh()
             AccessMethod.NETWORK -> checkNetworkAdb()
             AccessMethod.ROOT -> if (changed || !access.root.ready) authorizeRoot()
             AccessMethod.SHIZUKU -> scope.launch {
@@ -150,6 +150,7 @@ class AccessController(
     fun refresh() {
         scope.launch(Dispatchers.IO) {
             when (access.method.value) {
+                AccessMethod.WIRELESS -> if (pairing.isPreviouslyPaired && !pairing.isShellReady) pairing.reconnect(false)
                 AccessMethod.SHIZUKU -> access.shizuku.refresh()
                 AccessMethod.NETWORK -> withContext(Dispatchers.Main) { if (!networkCheck.value.pending) checkNetworkAdb() }
                 else -> Unit
@@ -157,3 +158,6 @@ class AccessController(
         }
     }
 }
+
+internal fun wirelessReady(trust: PairingTrustState, state: PairingState): Boolean =
+    trust == PairingTrustState.PAIRED && state == PairingState.CONNECTED

@@ -77,6 +77,8 @@ import com.ybblab.ddremote.ui.theme.AppShapes
 import com.ybblab.ddremote.ui.theme.Ink
 import com.ybblab.ddremote.ui.theme.StatusWarning
 import com.ybblab.ddremote.adb.AirModePairingManager.PairingState
+import com.ybblab.ddremote.adb.AirModePairingManager.PairingTrustState
+import com.ybblab.ddremote.adb.AirPairingFailure
 import com.ybblab.ddremote.adb.NetworkAdb
 import com.ybblab.ddremote.adb.messageRes
 import java.text.DateFormat
@@ -135,6 +137,8 @@ fun AccessContent(
         BatteryRestrictionDialog { showBatteryWarning = false }
     }
     val shizuku = state.shizuku
+    val reconnectWireless = method == AccessMethod.WIRELESS && state.trust == PairingTrustState.PAIRED && !ready
+    val wirelessOff = state.pairingFailure == AirPairingFailure.WIRELESS_DEBUGGING_OFF
     val steps = when (method) {
         AccessMethod.NETWORK -> {
             val result = networkCheck.result
@@ -172,7 +176,13 @@ fun AccessContent(
         AccessMethod.WIRELESS -> listOf(
             Step(R.string.setup_step_developer_title, R.string.setup_step_developer_desc, R.string.setup_step_developer_action,
                 done = developer || ready) { openAboutPhone(context) },
-            Step(
+            if (reconnectWireless) Step(
+                R.string.access_wireless, R.string.wireless_reconnect_desc,
+                if (wirelessOff) R.string.action_open_wireless_debugging else R.string.ui_retry,
+                done = false,
+            ) {
+                if (wirelessOff) onOpenWirelessDebugging() else controller.refresh()
+            } else Step(
                 R.string.setup_step_pair_title, R.string.setup_step_pair_desc,
                 when {
                     setupStep != null -> R.string.ui_setup_begin_wireless
@@ -197,7 +207,7 @@ fun AccessContent(
     val inSetup = setupStep != null
     val inputDenial = lastInputDenial?.collectAsStateWithLifecycle()?.value
 
-    val checking = checkingRoot || checkingNetwork
+    val checking = checkingRoot || checkingNetwork || (reconnectWireless && state.pairingState == PairingState.CONNECTING)
     SubScreen(
         title, onBack = onBack,
         setupStep = setupStep,
@@ -342,7 +352,7 @@ fun AccessContent(
                                     (i == 1 && shizuku.permissionBlocked))
                             ) Warning(stringResource(R.string.error_shizuku))
                             if (i == steps.lastIndex && method == AccessMethod.WIRELESS) state.pairingFailure?.let { Warning(stringResource(it.messageRes())) }
-                            if (i == steps.lastIndex && method == AccessMethod.WIRELESS && !ready) PairInputChoice(onOpenPairingOptions)
+                            if (i == steps.lastIndex && method == AccessMethod.WIRELESS && !ready && !reconnectWireless) PairInputChoice(onOpenPairingOptions)
                         }
                     }
                 }

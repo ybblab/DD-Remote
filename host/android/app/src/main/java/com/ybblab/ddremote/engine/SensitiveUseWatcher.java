@@ -6,7 +6,6 @@ package com.ybblab.ddremote.engine;
 import android.app.AppOpsManager;
 import android.content.Context;
 import android.os.Handler;
-import android.os.Process;
 import android.util.Log;
 import android.view.Display;
 
@@ -79,7 +78,7 @@ final class SensitiveUseWatcher {
     }
 
     private void onOpActiveChanged(String op, int uid, String packageName, boolean nowActive) {
-        if (packageName == null || uid == Process.SHELL_UID || uid == ownerUid || uid < Process.FIRST_APPLICATION_UID) {
+        if (packageName == null || uid == ownerUid || !DisplayContentInspector.isEngineUserUid(uid)) {
             return;
         }
         String kind = kindOf(op);

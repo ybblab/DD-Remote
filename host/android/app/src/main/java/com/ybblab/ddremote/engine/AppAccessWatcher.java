@@ -6,7 +6,6 @@ package com.ybblab.ddremote.engine;
 import android.app.AppOpsManager;
 import android.content.Context;
 import android.os.Handler;
-import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
@@ -188,8 +187,7 @@ final class AppAccessWatcher {
         int uid = (int) args[1];
         String packageName = args[2] instanceof String ? (String) args[2] : null;
         String kind = KINDS.get(op);
-        if (kind == null || packageName == null || uid == Process.SHELL_UID || uid == ownerUid
-                || uid < Process.FIRST_APPLICATION_UID) {
+        if (kind == null || packageName == null || uid == ownerUid || !DisplayContentInspector.isEngineUserUid(uid)) {
             return;
         }
         long now = System.currentTimeMillis();

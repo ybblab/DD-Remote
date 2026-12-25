@@ -115,4 +115,12 @@
     <string name="shizuku_ready">Ready</string>
     <string name="toast_enable_developer_first">Turn on Developer options first by tapping Build number 7 times in About phone</string>
     <string name="toast_open_developer_manually">Couldn\'t open Developer options directly. In Settings, open Developer options › Wireless debugging.</string>
+    <string name="error_root_launcher">Root was granted, but the shell helper did not start. Retry or choose another method.</string>
+    <string name="error_root_drop">The helper could not safely drop root privileges. Choose another method.</string>
+    <string name="error_root_exec">The helper switched to the shell user but could not start the system shell. Try another method.</string>
+    <string name="error_shizuku_service">Could not reach the Shizuku helper. Check that Shizuku is running and retry.</string>
+    <string name="error_shizuku_shell">The Shizuku helper could not start the Android shell safely. Try another method.</string>
+    <string name="wifi_required_title">Connect to Wi-Fi to restart remote access</string>
+    <string name="wifi_required_desc">Wireless debugging needs Wi-Fi to restart the engine. Connect to Wi-Fi and check Wireless debugging, or choose another method.</string>
+    <string name="wireless_reconnect_desc">Already paired. Connect to Wi-Fi and turn on Wireless debugging to reconnect.</string>
 </resources>

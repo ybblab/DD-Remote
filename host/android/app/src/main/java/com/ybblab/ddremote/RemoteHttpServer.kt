@@ -6,9 +6,11 @@ package com.ybblab.ddremote
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.net.IpPrefix
 import android.os.SystemClock
 import android.util.Log
+import android.view.Display
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -1381,6 +1383,9 @@ class RemoteHttpServer(
                         val reply = executeAsyncWsCommand(type, msg)
                         if (reply != null) {
                             if (viaWebSocket) session.enqueueText(reply.toString()) else session.sendReliable(reply.toString())
+                            if (type == "launch" && reply.optBoolean("leakedToDefaultDisplay")) {
+                                recordScreenLeak(trust.device(session.deviceId), msg.optString("component"))
+                            }
                         }
                     }
                 }
@@ -1423,11 +1428,12 @@ class RemoteHttpServer(
         val error = reply.optString("error")
         if (error.startsWith("INPUT_INJECTION_DENIED:")) {
             val operation = command.optString("op")
-            val interactive = runCatching {
-                context.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true
+            // Global interactivity can stay true while only the virtual screen is on.
+            val physicalScreenOn = runCatching {
+                context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)?.state == Display.STATE_ON
             }.getOrDefault(false)
-            Log.w("DDRemote", "Android denied remote input (op=$operation, screenInteractive=$interactive)")
-            onInputDenied(operation, interactive)
+            Log.w("DDRemote", "Android denied remote input (op=$operation, physicalScreenOn=$physicalScreenOn)")
+            onInputDenied(operation, physicalScreenOn)
             return
         }
         val now = SystemClock.elapsedRealtime()
@@ -1682,7 +1688,7 @@ class RemoteHttpServer(
 
     private fun recordScreenLeak(device: PairingRegistry.TrustedDevice?, component: String) {
         val now = SystemClock.elapsedRealtime()
-        if (now - lastLeakLogAt >= LEAK_LOG_INTERVAL_MS) {
+        if (lastLeakLogAt == 0L || now - lastLeakLogAt >= LEAK_LOG_INTERVAL_MS) {
             lastLeakLogAt = now
             val fields = JSONObject().put("component", component)
             if (device != null) fields.put("device", ConnectionLog.device(device))
