@@ -28,6 +28,7 @@ android {
             storePassword = System.getenv("DDREMOTE_KEYSTORE_PASSWORD")
             keyAlias = System.getenv("DDREMOTE_KEY_ALIAS")
             keyPassword = System.getenv("DDREMOTE_KEY_PASSWORD")
+            enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true
         }

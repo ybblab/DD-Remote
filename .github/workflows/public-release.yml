@@ -151,10 +151,14 @@ jobs:
           expected=$(printf '%s' "$EXPECTED" | tr 'A-F' 'a-f' | tr -d ':')
           test -n "$expected"
           for apk in dist/"$VERSION"/*-android.apk; do
-            # Host has minSdk 33, where apksigner only evaluates v3 by default; pass min-sdk 24 to verify both v2 and v3.
-            signatures=$("$apksigner" verify --min-sdk-version 24 --verbose --print-certs "$apk")
-            printf '%s\n' "$signatures" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || { echo "Missing v2 signature on $apk"; exit 1; }
-            printf '%s\n' "$signatures" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" || { echo "Missing v3 signature on $apk"; exit 1; }
+            # Check from API 23 so apksigner also validates v1. This does not change the APK's minSdk.
+            signatures=$("$apksigner" verify --min-sdk-version 23 --verbose --print-certs "$apk")
+            for scheme in v1 v2 v3; do
+              printf '%s\n' "$signatures" | grep -E "^Verified using $scheme scheme .*: true$" >/dev/null || {
+                echo "Missing $scheme signature on $apk"
+                exit 1
+              }
+            done
             digests=$(printf '%s\n' "$signatures" | sed -n 's/.*certificate SHA-256 digest: //p')
             test "$(printf '%s\n' "$digests" | wc -l | tr -d ' ')" = "1" || { echo "Unexpected signer count for $apk"; exit 1; }
             test "$digests" = "$expected" || { echo "Unexpected certificate for $apk"; exit 1; }
