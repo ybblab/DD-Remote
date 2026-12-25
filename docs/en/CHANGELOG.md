@@ -8,6 +8,16 @@
 All notable changes to DD-Remote are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.1]
+
+- Faster, more reliable Tailcat pairing and cross-network connections: caches the relay list, races dual relay candidates with clearer stage timing, avoids wasted retries after network switches, and redacts IP addresses in diagnostic logs.
+- Stronger route recovery and steady weak-network video: preserves healthy active routes, unifies LAN/virtual LAN and Tailscale failover, widens the WebRTC disconnect grace period, throttles resync keyframes, and reduces quality oscillation.
+- Fixed screen-off session and Root/authorization standby recovery, virtual display and keyboard binding edge cases, and audio recovery after engine changes or session unlock.
+- Recovers stale host key handles with clearer password save errors, and isolates audio and sensitive-access reports by Android profile.
+- Fixed Windows locale ID lookup for input languages, and enabled v1/v2/v3 APK signature verification for Android release builds.
+
+When upgrading from 0.4.0, update both the host and controller apps. The iPhone and iPad package requires self-signing. Self-signed Windows and macOS installers may trigger system warnings, and the macOS package is not notarized by Apple.
+
 ## [0.4.0]
 
 - Use Face ID, Touch ID, Windows Hello or Android system authentication on supported controllers. Enter your access password once and enable Device authentication. Future connections prompt automatically, with the access password always available as a fallback.
