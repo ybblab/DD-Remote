@@ -12,7 +12,7 @@ import javax.crypto.Mac
 import javax.crypto.SecretKey
 
 /**
- * Signs bytes with an HMAC key made inside the phone's Android Keystore (StrongBox when the phone has one). The key
+ * Signs bytes with an HMAC key made inside the phone's Android Keystore. The key
  * cannot be read out, so what it signs can only be checked on this phone.
  */
 class HardwareSeal(
@@ -29,15 +29,24 @@ class HardwareSeal(
         return try {
             sign(current, data)
         } catch (error: Exception) {
-            if (!canResetBrokenKey()) throw error
-            // Recover from a previously generated StrongBox HMAC key whose KeyMint HAL fails at sign time.
-            runCatching { Log.w(TAG, "HardwareSeal signing failed (${error.javaClass.simpleName}); regenerating TEE key") }
             synchronized(this) {
+                // A cached handle may stop working after a Keystore service restart. Reopen the same
+                // alias before considering a reset, including for passwords that already exist.
+                cachedKey?.takeIf { it !== current }?.let { return sign(it, data) }
                 cachedKey = null
-                runCatching { deleteKey() }
+                val reloaded = loadExisting()
+                if (reloaded != null) {
+                    try {
+                        return sign(reloaded, data).also { cachedKey = reloaded }
+                    } catch (retryError: Exception) {
+                        if (!canResetBrokenKey()) throw retryError
+                    }
+                } else if (!canResetBrokenKey()) throw error
+                // A previously generated StrongBox key can fail at sign time on first setup.
+                runCatching { Log.w(TAG, "HardwareSeal signing failed (${error.javaClass.simpleName}); regenerating TEE key") }
+                if (reloaded != null) deleteKey()
                 val replacement = generateKey(false)
-                cachedKey = replacement
-                sign(replacement, data)
+                sign(replacement, data).also { cachedKey = replacement }
             }
         }
     }

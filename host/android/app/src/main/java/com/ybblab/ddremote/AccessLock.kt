@@ -12,6 +12,7 @@ import java.security.SecureRandom
 import java.text.Normalizer
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.logging.Logger
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
@@ -63,19 +64,37 @@ class AccessLock(
     fun addChangeListener(listener: () -> Unit) { listeners.add(listener) }
     fun removeChangeListener(listener: () -> Unit) { listeners.remove(listener) }
 
+    enum class SaveFailure { KEY, STORAGE, ALREADY_SET }
+    class SaveException(val failure: SaveFailure, cause: Exception? = null) : IllegalStateException(failure.name, cause)
+
     /** Sets or changes the password, clearing existing grants and failed attempts. */
     fun set(password: String, initialOnly: Boolean = false) {
         require(problem(password) == null) { "password is too short or too easy to guess" }
-        val next = verifier(password, JSONObject())
+        val next = try {
+            verifier(password, JSONObject())
+        } catch (error: Exception) {
+            throw SaveException(SaveFailure.KEY, error)
+        }
         synchronized(this) {
-            check(!initialOnly || !state.has(MAC)) { "access password is already set" }
+            if (initialOnly && state.has(MAC)) throw SaveException(SaveFailure.ALREADY_SET)
             state.optJSONObject(OFFERED)?.let { next.put(OFFERED, it) }
+            try {
+                save(next)
+            } catch (error: Exception) {
+                throw SaveException(SaveFailure.STORAGE, error)
+            }
             passwordGeneration++
-            save(next)
             grants.clear()
             challenges.clear()
         }
-        listeners.forEach { it() }
+        // Password and revocation are committed. A broken session must not hide the change from other listeners.
+        listeners.forEach { listener ->
+            try {
+                listener()
+            } catch (error: Exception) {
+                Logger.getLogger("DDRemote").warning("Password change notification failed (${error.javaClass.simpleName})")
+            }
+        }
     }
 
     private fun verifier(password: String, next: JSONObject): JSONObject {

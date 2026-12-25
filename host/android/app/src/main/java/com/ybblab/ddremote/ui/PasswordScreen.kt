@@ -77,6 +77,18 @@ internal fun passwordOwnerCheck(deviceSecure: Boolean?, changing: Boolean): Pass
 private fun Context.isDeviceSecure(): Boolean? =
     getSystemService(KeyguardManager::class.java)?.isDeviceSecure
 
+internal fun passwordFailureMessage(failure: AccessLock.SaveFailure?): Int = when (failure) {
+    AccessLock.SaveFailure.KEY -> R.string.ui_password_key_failed
+    AccessLock.SaveFailure.STORAGE -> R.string.ui_password_storage_failed
+    AccessLock.SaveFailure.ALREADY_SET -> R.string.ui_password_already_set
+    null -> R.string.ui_password_save_failed
+}
+
+private fun logPasswordFailure(step: String, error: Throwable) {
+    // Exception messages can include data provided by the caller or the platform.
+    Log.e("DDRemote", "Access password $step failed (${error.javaClass.simpleName})")
+}
+
 /** Sets the mandatory password and checks the owner when the device has a secure screen lock. */
 @Composable
 fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, onNext: () -> Unit = {}) {
@@ -85,7 +97,7 @@ fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, o
     val set by app.lock.isSet.collectAsStateWithLifecycle()
     var entry by remember { mutableStateOf<PasswordEntryMode?>(null) }
     var phase by remember { mutableStateOf(PasswordSavePhase.IDLE) }
-    var saveFailed by remember { mutableStateOf(false) }
+    var issue by remember { mutableStateOf<Int?>(null) }
     var needsScreenLock by remember { mutableStateOf(false) }
     var verificationSignal by remember { mutableStateOf<CancellationSignal?>(null) }
     var pendingPassword by remember { mutableStateOf<String?>(null) }
@@ -132,6 +144,7 @@ fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, o
         }
     }
     val editPassword: () -> Unit = {
+        issue = null
         if (!app.lock.isSet.value) {
             entry = PasswordEntryMode.INITIAL
         } else if (context.isDeviceSecure() == true) {
@@ -141,7 +154,12 @@ fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, o
                 context = context,
                 title = checkTitle,
                 launchDeviceCredential = launchSystemLockCheck,
-                onCancelled = { if (request == verificationRequest) verificationSignal = null },
+                onCancelled = {
+                    if (request == verificationRequest) {
+                        verificationSignal = null
+                        issue = R.string.ui_password_verification_incomplete
+                    }
+                },
                 onConfirmed = {
                     if (request == verificationRequest) {
                         verificationSignal = null
@@ -169,7 +187,7 @@ fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, o
         val leaveEntry = {
             cancelVerification()
             entry = null
-            saveFailed = false
+            issue = null
         }
         val goBack = {
             cancelVerification()
@@ -180,7 +198,7 @@ fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, o
         BackHandler { if (!saving) goBack() }
         val commitPassword: (String) -> Unit = { password ->
             phase = PasswordSavePhase.SAVING
-            saveFailed = false
+            issue = null
             pendingPassword = null
             verificationSignal = null
             scope.launch {
@@ -188,29 +206,43 @@ fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, o
                     withContext(Dispatchers.Default) {
                         app.lock.set(password, initialOnly = !changing)
                     }
-                    app.scope.launch(Dispatchers.IO) {
-                        runCatching {
-                            app.connectionLog.append(
-                                ConnectionLog.Type.PASSWORD,
-                                JSONObject().put("action", if (changing) "changed" else "set"),
-                            )
-                        }.onFailure { Log.e("DDRemote", "Could not record the access password update", it) }
-                    }
-                    Toast.makeText(
-                        context,
-                        if (changing) R.string.ui_password_changed_toast else R.string.ui_password_on_toast,
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                    leaveEntry()
-                    app.sessions.retry()
-                    if (setup) onNext()
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    Log.e("DDRemote", "Could not save access password (${error.javaClass.simpleName})", error)
-                    saveFailed = true
+                    val failure = (error as? AccessLock.SaveException)?.failure
+                    logPasswordFailure(failure?.name ?: "save", error.cause ?: error)
+                    if (failure == AccessLock.SaveFailure.ALREADY_SET) leaveEntry()
+                    issue = passwordFailureMessage(failure)
+                    return@launch
                 } finally {
                     phase = PasswordSavePhase.IDLE
+                }
+
+                leaveEntry()
+                app.scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        app.connectionLog.append(
+                            ConnectionLog.Type.PASSWORD,
+                            JSONObject().put("action", if (changing) "changed" else "set"),
+                        )
+                    }.onFailure { logPasswordFailure("audit", it) }
+                }
+                val notice = try {
+                    app.sessions.retry()
+                    if (changing) R.string.ui_password_changed_toast else R.string.ui_password_on_toast
+                } catch (error: Exception) {
+                    logPasswordFailure("session restart", error)
+                    R.string.ui_password_saved_retry_service
+                }
+                runCatching { Toast.makeText(context, notice, Toast.LENGTH_SHORT).show() }
+                    .onFailure { logPasswordFailure("notice", it) }
+                if (setup) {
+                    try {
+                        onNext()
+                    } catch (error: Exception) {
+                        logPasswordFailure("setup navigation", error)
+                        issue = R.string.ui_password_saved_continue
+                    }
                 }
             }
         }
@@ -218,7 +250,7 @@ fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, o
             val request = ++verificationRequest
             verificationSignal?.cancel()
             pendingPassword = password
-            saveFailed = false
+            issue = null
             phase = PasswordSavePhase.VERIFYING
             val signal = confirmOwner(
                 context = context,
@@ -229,6 +261,7 @@ fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, o
                     if (request == verificationRequest) {
                         verificationSignal = null
                         pendingPassword = null
+                        issue = R.string.ui_password_verification_incomplete
                         if (phase == PasswordSavePhase.VERIFYING) phase = PasswordSavePhase.IDLE
                     }
                 },
@@ -245,7 +278,7 @@ fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, o
             ownerCheck = context.isDeviceSecure() == true,
             busy = saving || verifying,
             verifyingFallback = verifying && showCredentialFallback,
-            saveFailed = saveFailed,
+            issue = issue,
             onBack = { if (!saving) goBack() },
             onUseScreenLock = {
                 pendingPassword?.let { requestVerification(it, true) }
@@ -297,6 +330,10 @@ fun PasswordScreen(app: RemoteApp, onBack: () -> Unit, setup: Boolean = false, o
                 }
                 GroupFooter(stringResource(R.string.ui_password_note))
             }
+            issue?.let { message ->
+                if (setup) SetupFooter(stringResource(message), warning = true)
+                else GroupFooter(stringResource(message), warning = true)
+            }
             if (setup) SetupGroupTitle(stringResource(R.string.ui_password_rules_title))
             else GroupTitle(stringResource(R.string.ui_password_rules_title), Modifier.padding(top = 24.dp))
             InfoPanel {
@@ -320,7 +357,7 @@ private fun PasswordEntry(
     ownerCheck: Boolean,
     busy: Boolean,
     verifyingFallback: Boolean,
-    saveFailed: Boolean,
+    issue: Int?,
     onBack: () -> Unit,
     onUseScreenLock: () -> Unit,
     onCancelVerify: () -> Unit,
@@ -445,7 +482,7 @@ private fun PasswordEntry(
                 }
             }
             if (setup) fields() else Card { fields() }
-            val message = error ?: if (saveFailed) R.string.ui_password_save_failed else null
+            val message = error ?: issue
             if (setup) SetupFooter(stringResource(message ?: R.string.ui_setup_password_min), warning = message != null)
             else GroupFooter(stringResource(message ?: R.string.ui_password_hint), warning = message != null)
             if (setup) {
