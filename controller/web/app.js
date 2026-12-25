@@ -89,6 +89,10 @@
       deskIntroPrivate: '点开的应用在独立的虚拟屏幕上运行，不会出现在 Android 设备的屏幕上', deskIntroOk: '开始使用', deskIntroNever: '不再提醒',
       advancedSecurity: '安全校验', advancedPairing: '配对管理',
       routeLan: '同一 Wi‑Fi', routeP2p: '互联网直连',
+      soundCaptureError: '被控端暂时无法采集声音，正在重试。',
+      soundPlaybackError: '声音播放失败，请点击画面重试。',
+      soundUnsupported: '当前浏览器不支持声音播放。',
+      soundSuspended: '点击画面即可播放声音。',
       language: '语言', auto: '跟随系统', rotate: '旋转', native: '原机', nativeNote: '原机分辨率，与 Android 设备屏幕一致。',
       sizeFailed: '这个分辨率设置失败，请换一个。', sizeNote: '改变分辨率不会关闭已打开的应用。',
       leakWarning: '注意：检测到有窗口可能出现在 Android 设备的实体屏幕上，请核查，或立即停止远程控制。',
@@ -191,6 +195,10 @@
       deskIntroPrivate: "Apps you open run on their own virtual screen and never show on the Android device's own screen", deskIntroOk: 'Get started', deskIntroNever: "Don't show again",
       advancedSecurity: 'Security', advancedPairing: 'Pairing',
       routeLan: 'Same Wi‑Fi', routeP2p: 'Internet direct',
+      soundCaptureError: 'The Android device could not capture sound. Retrying.',
+      soundPlaybackError: 'Sound playback failed. Tap the screen to retry.',
+      soundUnsupported: 'This browser does not support sound playback.',
+      soundSuspended: 'Tap the screen to play sound.',
       language: 'Language', auto: 'Follow system', rotate: 'Rotate', native: 'Native', nativeNote: "Native: the Android device's own screen size.",
       sizeFailed: 'That size could not be set. Try another.', sizeNote: 'Changing the size keeps your open apps.',
       leakWarning: "Alert: an app window may have appeared on the Android device's physical screen. Check it or stop remote control.",
@@ -422,6 +430,7 @@
     if (typeof updateSizeControls === 'function') updateSizeControls();
     if (typeof renderDevices === 'function') renderDevices();
     if (typeof showStats === 'function') showStats();
+    updateSoundNotice();
     if (typeof showDeviceState === 'function') showDeviceState();
     if (typeof showLink === 'function') showLink();
     if (typeof renderCustomWallpapers === 'function') renderCustomWallpapers();
@@ -2393,6 +2402,9 @@
           closeRtc();
           closeVideoSocket();
           resetDecoder();
+          // A replacement engine numbers its streams from scratch. Only a true resume
+          // can reuse the old decoder and its duplicate/reordering checks.
+          resetAudioStream();
           setVideoTransport(null);
         }
         sessionId = msg.session;
@@ -4000,6 +4012,7 @@
     if (!ok) { $('screen-lock-error').textContent = words.unlockFailed; return; }
     screenLocked = false;
     screenLock.hidden = true;
+    if (soundStarted) ensureSoundGraph(true);
     pathChanged();
     updateStatusBar();
     $('screen')?.focus({ preventScroll: true });
@@ -4442,7 +4455,7 @@
   // volume keys set how loud it is, as they would for any app.
   let soundCodec = '';
   let soundCtx = null, soundNode = null, soundGraph = null, soundDecoder = null, soundDecoderStream = -1;
-  let soundStarted = false, soundOutputFailed = false;
+  let soundStarted = false, soundOutputFailed = false, soundCaptureFailed = false;
   let lastSoundStream = -1, lastSoundSeq = -1;
 
   async function pickSoundCodec() {
@@ -4465,8 +4478,9 @@
   // Keep the remote route active when the user mutes playback on this controller.
   async function requestSound() {
     if (!canPlaySound()) { reportSoundOutputFailure(); return; }
+    const session = sessionId;
     const codec = await pickSoundCodec();
-    if (!live()) return;
+    if (session !== sessionId || screenLocked || engineRecovering || (!live() && !rtc?.ready)) return;
     out.send(JSON.stringify({ type: 'audio', enabled: true, codec }));
     ensureSoundGraph(false);
   }
@@ -4477,20 +4491,29 @@
       reportSoundOutputFailure();
       return null;
     }
-    if (!soundCtx) {
+    if (!soundCtx || soundCtx.state === 'closed') {
       try {
         const ctx = new Ctor({ latencyHint: 'interactive' });
         if (!ctx.audioWorklet) { ctx.close(); throw new Error('AudioWorklet unavailable'); }
         soundCtx = ctx;
+        soundNode = soundGraph = null;
         soundStarted = ctx.state === 'running';
-        ctx.onstatechange = () => { if (ctx.state === 'running') soundStarted = true; };
+        ctx.onstatechange = () => {
+          if (soundCtx !== ctx) return;
+          if (ctx.state === 'running') {
+            soundStarted = true;
+            if (soundNode) soundOutputFailed = false;
+          }
+          updateSoundNotice();
+        };
       } catch (error) {
         reportSoundOutputFailure(error);
         return null;
       }
     }
     if ((fromGesture || soundStarted) && (soundCtx.state === 'suspended' || soundCtx.state === 'interrupted')) {
-      soundCtx.resume().catch(error => console.debug('Could not resume sound:', error));
+      const ctx = soundCtx;
+      ctx.resume().catch(error => { if (ctx === soundCtx) reportSoundOutputFailure(error); });
     }
     if (soundNode || soundGraph) return soundGraph;
     const ctx = soundCtx;
@@ -4498,10 +4521,18 @@
       if (soundCtx !== ctx) return null;
       const node = new AudioWorkletNode(ctx, 'dd-audio-player', { outputChannelCount: [2] });
       node.connect(ctx.destination);
+      node.onprocessorerror = () => {
+        if (node !== soundNode) return;
+        node.disconnect();
+        soundNode = soundGraph = null;
+        reportSoundOutputFailure();
+      };
       soundNode = node;
       soundOutputFailed = false;
+      updateSoundNotice();
       return node;
     }).catch(error => {
+      if (ctx !== soundCtx) return null;
       soundGraph = null;
       reportSoundOutputFailure(error);
       return null;
@@ -4510,9 +4541,23 @@
   }
 
   function reportSoundOutputFailure(error) {
-    if (soundOutputFailed) return;
     soundOutputFailed = true;
     if (error) console.debug('Sound unavailable:', error);
+    updateSoundNotice();
+  }
+
+  function updateSoundNotice() {
+    if (!sessionId || screenLocked || engineRecovering) return;
+    const next = soundOutputFailed ? (canPlaySound() ? words.soundPlaybackError : words.soundUnsupported)
+      : soundCaptureFailed ? words.soundCaptureError
+      : soundNode && soundCtx?.state !== 'running' ? words.soundSuspended : '';
+    const status = $('sound-notice');
+    if (next === status.textContent) return;
+    const note = $('text-error');
+    if (note.textContent === status.textContent) note.textContent = '';
+    status.hidden = !next;
+    status.textContent = next;
+    if (next && next !== words.soundUnsupported && !note.textContent) showNote(next);
   }
 
   // A mouse press or a completed touch can unlock playback.
@@ -4537,12 +4582,27 @@
     soundDecoderStream = -1;
   }
 
-  function resetAudioPlayback() {
+  function resetAudioStream() {
     closeSoundDecoder();
     lastSoundStream = -1;
     lastSoundSeq = -1;
+    soundCaptureFailed = false;
+    const status = $('sound-notice');
+    if ($('text-error').textContent === status.textContent) $('text-error').textContent = '';
+    status.textContent = '';
+    status.hidden = true;
     try { soundNode?.port.postMessage({ type: 'flush' }); } catch (_) {}
+  }
+
+  function resetAudioPlayback() {
+    resetAudioStream();
     suspendSoundOutput();
+  }
+
+  function fallbackSound(dec) {
+    if (soundDecoder !== dec) return;
+    closeSoundDecoder();
+    if (soundCodec === 'opus') { soundCodec = 'adpcm'; requestSound(); }
   }
 
   function soundDecoderFor(streamId) {
@@ -4553,7 +4613,7 @@
       const dec = new AudioDecoder({
         output: data => {
           try {
-            if (!soundNode) return;
+            if (soundDecoder !== dec || !soundNode || screenLocked) return;
             const frames = data.numberOfFrames, ch = data.numberOfChannels;
             if (!frames || !ch) return;
             const left = new Float32Array(frames), right = new Float32Array(frames);
@@ -4592,14 +4652,15 @@
               }
             }
             soundNode.port.postMessage({ type: 'pcm', left, right, sampleRate: data.sampleRate || 48000 }, [left.buffer, right.buffer]);
+          } catch (_) {
+            fallbackSound(dec);
           } finally {
             data.close();
           }
         },
         error: () => {
           // This engine cannot play Opus after all: ask for the simpler codec.
-          closeSoundDecoder();
-          if (soundCodec === 'opus') { soundCodec = 'adpcm'; requestSound(); }
+          fallbackSound(dec);
         },
       });
       dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
@@ -4614,7 +4675,7 @@
   }
 
   function handleAudioPacket(buffer) {
-    if (engineRecovering || buffer.byteLength <= 18) return;
+    if (engineRecovering || screenLocked || buffer.byteLength <= 18) return;
     const view = new DataView(buffer);
     if (view.getUint8(0) !== 0x03) return;
     const flags = view.getUint8(1), streamId = view.getUint32(2), seq = view.getUint32(6);
@@ -4634,11 +4695,12 @@
     }
     const dec = soundDecoderFor(streamId);
     if (!dec) return;
-    try { dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: ptsUs, data: payload })); } catch (_) { closeSoundDecoder(); }
+    try { dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: ptsUs, data: payload })); } catch (_) { fallbackSound(dec); }
   }
 
   function handleAudioState(msg) {
-    if (msg.error) console.debug('Android device sound unavailable:', msg.error);
+    soundCaptureFailed = !!msg.error;
+    updateSoundNotice();
   }
 
 

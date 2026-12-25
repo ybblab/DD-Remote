@@ -89,6 +89,7 @@ final class AudioStreamer implements AutoCloseable {
     private volatile int invalidatedStream;
     private volatile boolean active;
     private boolean enabled;
+    private boolean opusFailed;
     private String desiredCodec = "opus";
     private Map<String, Integer> attemptedScope = Map.of();
     private volatile State currentState = new State(false, 0, "opus", SAMPLE_RATE, CHANNELS, "none", "");
@@ -128,11 +129,14 @@ final class AudioStreamer implements AutoCloseable {
         if (!enabled) return;
         handler.removeCallbacks(refreshScope);
         Map<String, Integer> scope = resolveUids(audioPackages.get());
-        if (!scope.equals(attemptedScope) || (active && invalidatedStream == streamSeq)) {
-            stopLocked("");
+        if (!scope.equals(attemptedScope) || (active && invalidatedStream == streamSeq)
+                || (scope.isEmpty() && !currentState.error.isEmpty())) {
+            // A failed open owns no resources. Keep the error visible until capture
+            // actually recovers or the last eligible app has left the display.
+            if (active || scope.isEmpty()) stopLocked("");
             attemptedScope = scope;
             if (!scope.isEmpty()) {
-                startLocked(desiredCodec, scope);
+                startLocked(opusFailed ? "adpcm" : desiredCodec, scope);
                 // If opening the audio policy failed transiently, clear attemptedScope so the next refresh retries.
                 if (!active) attemptedScope = Map.of();
             }
@@ -216,7 +220,17 @@ final class AudioStreamer implements AutoCloseable {
         long frameIndex = 0;
 
         while (active && id == streamSeq) {
-            int read = readFully(rec, pcm, pcm.length);
+            int read;
+            try {
+                read = readFully(rec, pcm, pcm.length);
+            } catch (RuntimeException error) {
+                if (active && id == streamSeq) {
+                    Log.w(TAG, "AudioRecord stopped, reopening capture", error);
+                    invalidatedStream = id;
+                    onTasksChanged();
+                }
+                break;
+            }
             if (read <= 0) {
                 if (read < 0 && ++readErrors >= 5) {
                     // AudioServer restart or dead AudioRecord: invalidate so refreshScope reopens cleanly.
@@ -257,11 +271,7 @@ final class AudioStreamer implements AutoCloseable {
                         offset += chunk;
                     }
                 } catch (Throwable error) {
-                    if (active && id == streamSeq) {
-                        Log.w(TAG, "Opus input failed, restarting audio stream", error);
-                        invalidatedStream = id;
-                        onTasksChanged();
-                    }
+                    onOpusFailure(id, error);
                     break;
                 }
             } else {
@@ -292,10 +302,25 @@ final class AudioStreamer implements AutoCloseable {
                     encoder.releaseOutputBuffer(outIndex, false);
                 }
             } catch (Throwable error) {
-                if (active && id == streamSeq) Log.w(TAG, "Opus drain stopped", error);
+                onOpusFailure(id, error);
                 break;
             }
         }
+    }
+
+    // Never join a codec worker from itself. A late error from a retired encoder must
+    // not tear down its replacement, nor should a failing codec restart indefinitely.
+    private void onOpusFailure(int id, Throwable error) {
+        if (!active || id != streamSeq) return;
+        handler.post(() -> {
+            synchronized (AudioStreamer.this) {
+                if (!active || id != streamSeq) return;
+                Log.w(TAG, "Opus failed, switching to IMA-ADPCM", error);
+                opusFailed = true;
+                invalidatedStream = id;
+                refreshScope();
+            }
+        });
     }
 
     private void sendPacket(int id, Set<String> packages, long ptsUs, int flags, byte[] data) {
@@ -512,6 +537,7 @@ final class AudioStreamer implements AutoCloseable {
     @Override
     public synchronized void close() {
         enabled = false;
+        opusFailed = false;
         handler.removeCallbacks(refreshScope);
         attemptedScope = Map.of();
         stopLocked("");
