@@ -240,16 +240,18 @@ func routeChanged(before, after []byte, name string) bool {
 var (
 	diagMatch  = regexp.MustCompile(`(?i)magicsock|disco|derp|stun|call-me-maybe|endpoint|direct|meow|portmap`)
 	diagRedact = regexp.MustCompile(`(nodekey:|discokey:)([0-9a-f]{12})[0-9a-f]+`)
+	diagIPv6   = regexp.MustCompile(`\[[0-9a-fA-F:]+\]:[0-9]+`)
+	diagIPv4   = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b`)
 )
 
-// tailcatDiagLogger forwards only rate-limited P2P/relay diagnostic lines with keys shortened.
+// tailcatDiagLogger forwards only rate-limited P2P/relay diagnostic lines with keys and IP addresses redacted.
 func tailcatDiagLogger(sink func(string)) func(string, ...any) {
 	var mu sync.Mutex
 	windowStart := time.Now()
 	count := 0
 	return func(format string, args ...any) {
 		msg := fmt.Sprintf(format, args...)
-		if !diagMatch.MatchString(msg) {
+		if strings.Contains(msg, "NetworkMap:") || !diagMatch.MatchString(msg) {
 			return
 		}
 		mu.Lock()
@@ -265,6 +267,8 @@ func tailcatDiagLogger(sink func(string)) func(string, ...any) {
 		count++
 		mu.Unlock()
 		msg = diagRedact.ReplaceAllString(msg, "${1}${2}…")
+		msg = diagIPv6.ReplaceAllString(msg, "<v6>")
+		msg = diagIPv4.ReplaceAllString(msg, "<v4>")
 		if len(msg) > 220 {
 			msg = msg[:220]
 		}

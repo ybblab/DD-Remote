@@ -186,7 +186,7 @@ class RemoteHttpServer(
                 }
             }
             if (rtcResult == OutboundQueue.Offer.RESYNC) scheduleRtcResync()
-            else if (result == OutboundQueue.Offer.RESYNC) requestKeyFrame()
+            else if (result == OutboundQueue.Offer.RESYNC) requestResyncKeyFrame()
             if (result == OutboundQueue.Offer.RESYNC && quality.onCongestion()) applyQuality()
         }
     }
@@ -427,15 +427,26 @@ class RemoteHttpServer(
     }
 
     private val keyFrameRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val lastResyncKeyFrameMs = java.util.concurrent.atomic.AtomicLong(0L)
 
-    // Let the data channel drain first. A key frame sent into a full queue would trigger another RESYNC.
+    // Let the data channel drain and rate-limit recovery keyframes so large I-frames do not amplify congestion.
     private val rtcResyncPending = AtomicBoolean(false)
     private fun scheduleRtcResync() {
         if (!rtcResyncPending.compareAndSet(false, true)) return
+        val remaining = (RESYNC_KEYFRAME_COOLDOWN_MS - (SystemClock.elapsedRealtime() - lastResyncKeyFrameMs.get())).coerceAtLeast(0L)
+        val delay = maxOf(RtcLink.VIDEO_QUEUE_MS * 2, remaining)
         networkHandler.postDelayed({
             rtcResyncPending.set(false)
-            if (running && wsSessions.any { it.acceptsTraffic && it.wantsH264 && it.rtc?.ready == true }) requestKeyFrame()
-        }, RtcLink.VIDEO_QUEUE_MS)
+            if (running && wsSessions.any { it.acceptsTraffic && it.wantsH264 && it.rtc?.ready == true }) requestResyncKeyFrame()
+        }, delay)
+    }
+
+    private fun requestResyncKeyFrame() {
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastResyncKeyFrameMs.get()
+        if (now - prev < RESYNC_KEYFRAME_COOLDOWN_MS) return
+        if (!lastResyncKeyFrameMs.compareAndSet(prev, now)) return
+        requestKeyFrame()
     }
 
     /** A slow viewer dropped video; ask the encoder for a fresh key frame, at most one request in flight. */
@@ -2703,6 +2714,7 @@ class RemoteHttpServer(
         private const val UNAUTH_KEEPALIVE_TIMEOUT_MS = 6_000
         private const val MAX_PREAUTH_KEEPALIVE_REQUESTS = 16
         private const val VIDEO_IDLE_TIMEOUT_MS = 30_000
+        private const val RESYNC_KEYFRAME_COOLDOWN_MS = 850L
         private const val LOCK_TOUCH_INTERVAL_MS = 30_000L
         private val USER_ACTIVITY_WS_TYPES = setOf(
             "touch", "tap", "swipe", "scroll", "text", "compose", "key", "keyev", "launch", "display", "wallpaper", "wallpaper_remove",

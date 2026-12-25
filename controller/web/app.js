@@ -3222,15 +3222,15 @@
     if (!attempt.videoRtt) attempt.videoRtt = [];
     const samples = attempt.videoRtt;
     samples.push(sample);
-    if (samples.length > 6) samples.shift();
+    if (samples.length > 12) samples.shift();
     const floor = attempt.videoRttFloor ?? Math.min(...samples);
-    // A consistently high RTT may just be distance. Repeated spikes above this path's recent floor indicate
-    // queueing or instability, even when the encoder's send queue and ICE connection still look healthy.
-    const spikes = samples.filter(rtt => rtt >= Math.max(125, floor + 80, floor * 1.5)).length;
+    // Repeated spikes above the path's recent floor—or sustained high RTT (180ms+)—indicate queueing or jitter.
+    const spikeThreshold = Math.max(125, floor + 80, floor * 1.5);
+    const spikes = samples.filter(rtt => rtt >= spikeThreshold || (floor >= 160 && rtt >= 180)).length;
     const previous = attempt.videoLimit;
     let next = previous;
     if (spikes >= 2) next = Math.min(3, (previous || 0) + 1);
-    else if (previous && samples.length === 6 && spikes === 0) next = previous - 1;
+    else if (previous && samples.length === 12 && spikes === 0) next = previous - 1;
     if (next === previous) return;
     attempt.videoLimit = next;
     attempt.videoRttFloor = next ? floor : undefined;
@@ -3246,11 +3246,11 @@
     // Keep a detected weak-link cap during a temporary video fallback on the same peer.
     const limitDirect = preferH264 ? rtc?.videoLimit : undefined;
     let maxFps = 60, maxKbps = 0;
-    if (limitTailcat) { maxFps = 10; maxKbps = 500; }
+    if (limitTailcat) { maxFps = 8; maxKbps = 320; }
     else if (relay) { maxFps = 15; maxKbps = 1000; }
-    else if (limitDirect === 1) { maxFps = 45; maxKbps = 3500; }
-    else if (limitDirect === 2) { maxFps = 30; maxKbps = 1800; }
-    else if (limitDirect === 3) { maxFps = 15; maxKbps = 800; }
+    else if (limitDirect === 1) { maxFps = 30; maxKbps = 2000; }
+    else if (limitDirect === 2) { maxFps = 20; maxKbps = 1000; }
+    else if (limitDirect === 3) { maxFps = 15; maxKbps = 600; }
     const text = JSON.stringify({
       // Adjust the direct stream in place. Changing the preset scale would restart the encoder.
       type: 'quality', preset: limitTailcat ? 'smooth' : qualityPreset,

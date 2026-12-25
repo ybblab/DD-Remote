@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -346,6 +347,8 @@ func (s *accountlessStore) recentlyReceived(id string) bool {
 var (
 	tailcatDiagMatch  = regexp.MustCompile(`(?i)magicsock|disco|derp|stun|call-me-maybe|endpoint|direct|meow|portmap`)
 	tailcatDiagRedact = regexp.MustCompile(`(nodekey:|discokey:)([0-9a-f]{12})[0-9a-f]+`)
+	tailcatDiagIPv6   = regexp.MustCompile(`\[[0-9a-fA-F:]+\]:[0-9]+`)
+	tailcatDiagIPv4   = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b`)
 )
 
 func tailcatDiagLogger(sink func(string)) func(string, ...any) {
@@ -354,7 +357,7 @@ func tailcatDiagLogger(sink func(string)) func(string, ...any) {
 	count := 0
 	return func(format string, args ...any) {
 		msg := fmt.Sprintf(format, args...)
-		if !tailcatDiagMatch.MatchString(msg) {
+		if strings.Contains(msg, "NetworkMap:") || !tailcatDiagMatch.MatchString(msg) {
 			return
 		}
 		mu.Lock()
@@ -370,6 +373,8 @@ func tailcatDiagLogger(sink func(string)) func(string, ...any) {
 		count++
 		mu.Unlock()
 		msg = tailcatDiagRedact.ReplaceAllString(msg, "${1}${2}…")
+		msg = tailcatDiagIPv6.ReplaceAllString(msg, "<v6>")
+		msg = tailcatDiagIPv4.ReplaceAllString(msg, "<v4>")
 		if len(msg) > 220 {
 			msg = msg[:220]
 		}

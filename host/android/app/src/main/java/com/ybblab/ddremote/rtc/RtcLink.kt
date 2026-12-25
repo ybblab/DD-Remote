@@ -364,8 +364,8 @@ internal class RtcLink(
         private const val MAX_PENDING_ICE = 256
         private const val MAX_CANDIDATE_LOGS = 20
         private const val MAX_CONTROL_BYTES = 512 * 1024
-        const val VIDEO_QUEUE_MS = 150L
-        fun videoQueueBytes(bitrate: Int) = (bitrate * VIDEO_QUEUE_MS / 8_000).coerceIn(32 * 1024L, 256 * 1024L)
+        const val VIDEO_QUEUE_MS = 120L
+        fun videoQueueBytes(bitrate: Int) = (bitrate * VIDEO_QUEUE_MS / 8_000).coerceIn(16 * 1024L, 160 * 1024L)
         const val MAX_AUDIO_BUFFERED_BYTES = 32 * 1024L
 
         private fun formatCandCounts(counts: Map<String, Int>): String =
