@@ -2140,7 +2140,7 @@
   }
 
   // Measure control and direct paths separately: old video packets cannot keep a dead control link alive.
-  const CONTROL_TIMEOUT_MS = 8500, SIGNAL_TIMEOUT_MS = 15000, CONNECT_TIMEOUT_MS = 9000, HANDOVER_PROBE_MS = 2500;
+  const CONTROL_TIMEOUT_MS = 8500, SIGNAL_TIMEOUT_MS = 15000, CONNECT_TIMEOUT_MS = 19000, VIDEO_CONNECT_TIMEOUT_MS = 10000, HANDOVER_PROBE_MS = 2500;
   const VIDEO_QUIET_MS = 6000, VIDEO_KEYFRAME_TIMEOUT_MS = 4500;
   let lastControlAt = 0, connectTimer = null, connectingSince = 0;
   let handoverTimer = null, handoverPingAt = 0;
@@ -2347,7 +2347,7 @@
     const socket = openSocket('/ws/video');
     mediaWs = socket;
     socket.binaryType = 'arraybuffer';
-    mediaConnectTimer = setTimeout(() => mediaSocketLost(socket), CONNECT_TIMEOUT_MS);
+    mediaConnectTimer = setTimeout(() => mediaSocketLost(socket), VIDEO_CONNECT_TIMEOUT_MS);
     socket.onopen = () => {
       if (mediaWs !== socket || !live()) return;
       lastMediaAt = performance.now();

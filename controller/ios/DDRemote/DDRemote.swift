@@ -315,7 +315,15 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKScriptMess
     /// Names the interface iOS now sends traffic through, so the core moves its connections to it at once.
     private func watchNetwork() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
-            let name = path.status == .satisfied ? (path.availableInterfaces.first?.name ?? "") : ""
+            let name: String
+            if path.status == .satisfied {
+                let preferredTypes: [NWInterface.InterfaceType] = [.wiredEthernet, .wifi, .cellular]
+                let active = preferredTypes.first { path.usesInterfaceType($0) }
+                    .flatMap { type in path.availableInterfaces.first { $0.type == type } }
+                name = active?.name ?? path.availableInterfaces.first?.name ?? ""
+            } else {
+                name = ""
+            }
             self?.networkInterface = name
             DdcoreSetNetwork("", name)
         }

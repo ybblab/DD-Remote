@@ -467,7 +467,10 @@
     <string name="ui_pair_tailcat_approved_title">已允许配对</string>
     <string name="ui_pair_tailcat_approved">正在等待控制端完成配对</string>
     <string name="ui_pair_tailcat_complete">控制端已配对</string>
-    <string name="ui_pair_lan_desc">两台设备连着同一 Wi‑Fi 时使用。</string>
+    <string name="ui_pair_use_vpn">使用虚拟局域网 · %1$s</string>
+    <string name="ui_pair_ip">IP · %1$s</string>
+    <string name="ui_pair_use_wifi">使用 Wi-Fi · %1$s</string>
+    <string name="ui_pair_lan_desc">通过 Wi-Fi 或已连接的虚拟局域网配对。</string>
     <string name="ui_pair_show_qr">二维码</string>
     <string name="ui_pair_show_code">配对码</string>
     <string name="ui_pair_qr_instruction">在控制端选同一种连接方式，再点「扫描二维码」。</string>

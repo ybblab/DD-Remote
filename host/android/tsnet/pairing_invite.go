@@ -16,7 +16,7 @@ import (
 const invitePort = "47821"
 
 func servePairingInvite(ctx context.Context, target, id string) {
-	startup, cancel := context.WithTimeout(ctx, 15*time.Second)
+	startup, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	relays, err := tailcat.FetchDERPMap(startup)
 	if err != nil {
@@ -105,7 +105,7 @@ func servePairingInvite(ctx context.Context, target, id string) {
 				defer c.Close()
 				stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 				defer stop()
-				_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+				_ = c.SetDeadline(time.Now().Add(20 * time.Second))
 				// The all-zero address signals a pairing-only bridge. The peer key comes
 				// from the temporary WireGuard connection, never the client's HTTP body.
 				header := append(make([]byte, 16), id+peer.String()...)

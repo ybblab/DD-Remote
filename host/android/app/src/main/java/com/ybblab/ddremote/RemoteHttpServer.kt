@@ -682,7 +682,7 @@ class RemoteHttpServer(
     internal fun isRunning() = running
 
     @Synchronized internal fun openLan(address: Inet4Address, subnet: IpPrefix): Boolean {
-        if (!running || !LanAccess.isPrivateLanAddress(address) || !subnet.contains(address)) return false
+        if (!running || !(LanAccess.isPrivateLanAddress(address) || LanAccess.isVirtualAddress(address)) || !subnet.contains(address)) return false
         closeLan()
         val tls = sslContext ?: return false
         val socket = runCatching {
@@ -726,7 +726,8 @@ class RemoteHttpServer(
                 }
                 val peer = raw.inetAddress
                 if (lanEntry != null && (lan.get() !== lanEntry || peer !is Inet4Address ||
-                        !LanAccess.isPrivateLanAddress(peer))) {
+                        !(LanAccess.isPrivateLanAddress(peer) ||
+                            (LanAccess.isVirtualAddress(lanEntry.socket.inetAddress as Inet4Address) && LanAccess.isVirtualAddress(peer))))) {
                     runCatching { raw.close() }
                     continue
                 }
@@ -842,7 +843,7 @@ class RemoteHttpServer(
 
     private fun handleTailcatPairing(socket: SSLSocket, id: String, peer: String) {
         val manager = accountless ?: return
-        socket.soTimeout = 6_000
+        socket.soTimeout = 12_000
         socket.startHandshake()
         val request = readRequest(BufferedInputStream(socket.inputStream))
         if (request.method != "POST" || request.path != "/api/tailcat/pair") return
@@ -2691,12 +2692,12 @@ class RemoteHttpServer(
         const val DEFAULT_IDLE_DISPLAY_RELEASE_MS = 30_000L
         private const val NETWORK_SETTLE_MS = 500L
         private const val VIDEO_PROBE_MS = 6_000L
-        private const val WS_AUTH_TIMEOUT_MS = 5_000
+        private const val WS_AUTH_TIMEOUT_MS = 10_000
         private const val BRIDGE_HEADER_BYTES = 48
         private const val BRIDGE_AUTH_TIMEOUT_MS = 500
         private const val MAX_PENDING_HANDSHAKES = 16
         private const val HANDSHAKE_TIMEOUT_SECONDS = 10L
-        private const val UNAUTH_KEEPALIVE_TIMEOUT_MS = 4_000
+        private const val UNAUTH_KEEPALIVE_TIMEOUT_MS = 6_000
         private const val MAX_PREAUTH_KEEPALIVE_REQUESTS = 16
         private const val VIDEO_IDLE_TIMEOUT_MS = 30_000
         private const val LOCK_TOUCH_INTERVAL_MS = 30_000L

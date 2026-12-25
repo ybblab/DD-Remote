@@ -560,6 +560,8 @@ private enum class PairingView(val title: Int) {
 fun AddDeviceScreen(app: RemoteApp, onBack: () -> Unit) {
     val context = LocalContext.current
     val lan by app.lan.state.collectAsStateWithLifecycle()
+    val vpnAddress by app.lan.vpnAddress.collectAsStateWithLifecycle()
+    val wifiAddress by app.lan.wifiAddress.collectAsStateWithLifecycle()
     val tailnet by app.tailnet.state.collectAsStateWithLifecycle()
     val snapshot by app.sessions.snapshot.collectAsStateWithLifecycle()
     val remoteEnabled by app.sessions.enabled.collectAsStateWithLifecycle()
@@ -800,6 +802,15 @@ fun AddDeviceScreen(app: RemoteApp, onBack: () -> Unit) {
                     else GroupFooter(stringResource(R.string.ui_add_not_on), warning = true)
                     return@content
                 }
+                if (view == PairingView.LAN) {
+                    val alternate = if (lan.vpn) wifiAddress else vpnAddress
+                    if (alternate != null) {
+                        val label = if (lan.vpn) R.string.ui_pair_use_wifi else R.string.ui_pair_use_vpn
+                        SecondaryButton(stringResource(label, alternate), modifier = Modifier.fillMaxWidth(), onClick = {
+                            if (lan.vpn) app.lan.selectWifi(alternate) else app.lan.selectVpn(alternate)
+                        })
+                    }
+                }
                 if (address == null) {
                     GroupFooter(stringResource(if (lan.enabled || requestedLan) R.string.ui_lan_pair_network else R.string.ui_lan_pair_hint))
                     return@content
@@ -807,7 +818,7 @@ fun AddDeviceScreen(app: RemoteApp, onBack: () -> Unit) {
                 current ?: return@content
                 if (qrAvailable) PairingFormat(showCode, { showCode = it })
                 if (showCode || !qrAvailable) {
-                    PairingCodeCard(current, left)
+                    PairingCodeCard(current, left, address)
                     GroupFooter(stringResource(R.string.ui_pair_code_instruction))
                 } else {
                     PairingQrCard(current, address, left)
@@ -1168,10 +1179,16 @@ private fun PairingQrCard(invitation: Sessions.Invitation, address: String, left
 }
 
 @Composable
-private fun PairingCodeCard(invitation: Sessions.Invitation, left: Long) {
+private fun PairingCodeCard(invitation: Sessions.Invitation, left: Long, address: String? = null) {
     val context = LocalContext.current
     Card {
         Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            if (address != null) {
+                Text(stringResource(R.string.ui_pair_ip, address), style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
+                    color = Ink.primary, modifier = Modifier.padding(bottom = 12.dp).clickable {
+                        copy(context, address, R.string.ui_copied, sensitive = false)
+                    })
+            }
             Text(stringResource(R.string.ui_code_label), style = MaterialTheme.typography.labelMedium, color = Ink.secondary)
             if (left > 0) {
                 CodeDigits(invitation.code, modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().padding(top = 10.dp))

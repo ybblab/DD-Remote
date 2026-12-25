@@ -68,14 +68,19 @@ type accountlessStore struct {
 	file    string
 	box     *sealBox
 	peers   map[string]accountlessPeer
-	clients map[string]*accountlessClient
-	misses  map[string]int // Failed presence checks in a row of the current client.
-	closed  bool
+	clients    map[string]*accountlessClient
+	misses     map[string]int // Failed presence checks in a row of the current client.
+	pathMisses map[string]int // Consecutive direct-path probes with no reply.
+	closed     bool
 }
 
 // presenceMissLimit is how many presence checks in a row may fail before the client is rebuilt. A client that
 // keeps failing is usually stuck on sockets or a relay session from before a sleep or a phone restart.
 const presenceMissLimit = 3
+
+// pathMissLimit is how many consecutive failed path probes reset a cached "direct" state back to unknown
+// so video falls back to conservative relay limits instead of overflowing a downgraded link.
+const pathMissLimit = 2
 
 func openAccountlessStore(dir string, secret []byte, hub *hub) (*accountlessStore, error) {
 	box, err := newSealBox(secret, "accountless-devices")
@@ -84,7 +89,7 @@ func openAccountlessStore(dir string, secret []byte, hub *hub) (*accountlessStor
 	}
 	s := &accountlessStore{hub: hub, file: filepath.Join(dir, "accountless.sealed"), box: box,
 		peers: map[string]accountlessPeer{}, clients: map[string]*accountlessClient{},
-		misses: map[string]int{}}
+		misses: map[string]int{}, pathMisses: map[string]int{}}
 	data, err := os.ReadFile(s.file)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -125,6 +130,7 @@ func (s *accountlessStore) put(id string, peer accountlessPeer) error {
 	s.peers = next
 	if client := s.clients[id]; client != nil {
 		delete(s.clients, id)
+		delete(s.pathMisses, id)
 		s.hub.setTailcatPath(id, "")
 		_ = client.Close()
 	}
@@ -143,6 +149,7 @@ func (s *accountlessStore) client(id string) (*accountlessClient, error) {
 		client = &accountlessClient{Client: &tailcat.Client{Server: peer.Addr, Key: peer.Key, Logf: func(string, ...any) {}}}
 		s.clients[id] = client
 		delete(s.misses, id)
+		delete(s.pathMisses, id)
 	}
 	return client, nil
 }
@@ -155,6 +162,7 @@ func (s *accountlessStore) resetClients(stop bool) {
 	clients := s.clients
 	s.clients = make(map[string]*accountlessClient)
 	clear(s.misses)
+	clear(s.pathMisses)
 	for id := range clients {
 		s.hub.setTailcatPath(id, "")
 	}
@@ -218,7 +226,7 @@ func presenceDial(ctx context.Context, client *accountlessClient, port uint16) (
 	if client.lastReceived.Load() == 0 {
 		return client.DialTCPPort(ctx, port)
 	}
-	attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+	attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
 	conn, err := client.DialTCPPort(attempt, port)
 	cancel()
 	if err == nil || ctx.Err() != nil {
@@ -251,6 +259,7 @@ func (s *accountlessStore) notePresence(id string, client *accountlessClient, ok
 		return
 	}
 	delete(s.misses, id)
+	delete(s.pathMisses, id)
 	delete(s.clients, id)
 	s.hub.setTailcatPath(id, "")
 	s.mu.Unlock()
@@ -267,10 +276,27 @@ func (s *accountlessStore) probePath(ctx context.Context, id string) {
 	// A relay reply can arrive before the direct path answers during the same probe.
 	// Publish one result so a live encoder doesn't switch quality twice.
 	path := probeDirectPath(ctx, time.Second, client.DiscoPing)
+	s.recordPathProbe(id, client, path)
+}
+
+func (s *accountlessStore) recordPathProbe(id string, client *accountlessClient, path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if path != "" && s.clients[id] == client {
+	if s.clients[id] != client {
+		return
+	}
+	if path != "" {
+		delete(s.pathMisses, id)
 		s.hub.setTailcatPath(id, path)
+		return
+	}
+	if s.pathMisses == nil {
+		s.pathMisses = map[string]int{}
+	}
+	s.pathMisses[id]++
+	if s.pathMisses[id] >= pathMissLimit {
+		delete(s.pathMisses, id)
+		s.hub.setTailcatPath(id, "")
 	}
 }
 

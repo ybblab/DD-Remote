@@ -473,7 +473,10 @@
     <string name="ui_pair_tailcat_approved_title">Pairing approved</string>
     <string name="ui_pair_tailcat_approved">Waiting for the controller to finish pairing</string>
     <string name="ui_pair_tailcat_complete">Controller paired</string>
-    <string name="ui_pair_lan_desc">Use when both devices are on the same Wi‑Fi.</string>
+    <string name="ui_pair_use_vpn">Use virtual LAN · %1$s</string>
+    <string name="ui_pair_ip">IP · %1$s</string>
+    <string name="ui_pair_use_wifi">Use Wi-Fi · %1$s</string>
+    <string name="ui_pair_lan_desc">Use Wi-Fi or a connected virtual LAN.</string>
     <string name="ui_pair_show_qr">QR code</string>
     <string name="ui_pair_show_code">Pairing code</string>
     <string name="ui_pair_qr_instruction">Select the same connection method on the controller, then tap Scan QR code.</string>

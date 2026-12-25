@@ -438,9 +438,15 @@ class TailnetManager(
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 if (networkCallback !== this) return
                 val switched = lastNetwork != network
+                val routeHandoff = lastNetwork != null && lastNetwork != network
                 if (switched) networkBlocked = false
                 lastNetwork = network
-                publishInterfaces(dir, linkProperties.interfaceName.orEmpty(), force = switched)
+                publishInterfaces(
+                    dir,
+                    linkProperties.interfaceName.orEmpty(),
+                    force = switched,
+                    forceRebind = routeHandoff && !accountless,
+                )
                 if (switched) thread(isDaemon = true) {
                     Thread.sleep(NETWORK_SETTLE_MS)
                     if (networkCallback === this) publishInterfaces(dir)

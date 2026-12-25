@@ -45,6 +45,32 @@ func lanAddress(addr netip.Addr) bool {
 	return addr.Is4() && addr.IsPrivate() && addr.Zone() == ""
 }
 
+func virtualAddress(addr netip.Addr) bool {
+	return tsaddr.IsTailscaleIPv4(addr) && addr != tsaddr.TailscaleServiceIP()
+}
+
+func (h *hub) localRoute(addr netip.Addr) bool {
+	if h == nil || !virtualAddress(addr) {
+		return lanAddress(addr)
+	}
+	_, ok := h.virtualLAN.Load(addr)
+	return ok
+}
+
+// During pairing the chosen channel takes precedence over any previous binding.
+func (ps *proxySet) pairDial(channel string) func(context.Context, string, string) (net.Conn, error) {
+	if ps.dialFn != nil {
+		return ps.dialFn
+	}
+	if channel == "lan" {
+		return dialLan
+	}
+	if channel == "tailscale" && ps.server != nil {
+		return ps.server.Dial
+	}
+	return ps.dial
+}
+
 func lanNetworks() []lanNetwork {
 	var networks []lanNetwork
 	netmon.ForeachInterfaceAddress(func(iface netmon.Interface, prefix netip.Prefix) {
@@ -78,7 +104,7 @@ func onLAN(addr netip.Addr) bool {
 
 func dialLan(ctx context.Context, _, address string) (net.Conn, error) {
 	endpoint, err := netip.ParseAddrPort(address)
-	if err != nil || endpoint.Port() != 47820 || !lanAddress(endpoint.Addr()) {
+	if err != nil || endpoint.Port() != 47820 || (!lanAddress(endpoint.Addr()) && !virtualAddress(endpoint.Addr())) {
 		return nil, errors.New("invalid local endpoint")
 	}
 	for _, n := range lanNetworks() {
@@ -88,11 +114,17 @@ func dialLan(ctx context.Context, _, address string) (net.Conn, error) {
 			if err == nil {
 				return conn, nil
 			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 		}
 	}
 	// Routed private subnets and virtual LANs (e.g. ZeroTier, EasyTier, WireGuard) are not on the
 	// broadcast-domain interface list above; dial via the OS routing table while still requiring a
 	// private IPv4 address and the owner-verified TLS public key.
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	dialer := net.Dialer{Timeout: 3 * time.Second}
 	return dialer.DialContext(ctx, "tcp4", address)
 }
@@ -189,6 +221,7 @@ func discoverLan(ctx context.Context, h *hub) {
 
 type lanInvite struct {
 	ip, pin, code string
+	channel       string
 	manual        bool
 	localOnly     bool
 }
@@ -215,11 +248,11 @@ func parseDeviceInvite(payload, channel string) (lanInvite, error) {
 	if err != nil || !pairingEndpoint(addr, channel) || !isValidSha256Hex(pin) || pin != strings.ToLower(pin) || !validPairingCode(code) {
 		return lanInvite{}, errors.New("invalid local pairing invitation")
 	}
-	return lanInvite{ip: addr.String(), pin: pin, code: code}, nil
+	return lanInvite{ip: addr.String(), pin: pin, code: code, channel: channel}, nil
 }
 
 func pairingEndpoint(addr netip.Addr, channel string) bool {
-	return (channel == "tailscale" && tsaddr.IsTailscaleIP(addr)) || (channel == "lan" && lanAddress(addr))
+	return (channel == "tailscale" && tsaddr.IsTailscaleIP(addr)) || (channel == "lan" && (lanAddress(addr) || virtualAddress(addr)))
 }
 
 func validPairingCode(code string) bool {
@@ -258,7 +291,7 @@ func (ps *proxySet) pairInvite(ctx context.Context, invite lanInvite, device Dev
 	}
 	req.Header.Set("Content-Type", "application/json")
 	transport := &http.Transport{
-		DialContext: ps.dial,
+		DialContext: ps.pairDial(invite.channel),
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: true, // Verify the owner's pinned key independently of DNS and CA names.
@@ -293,7 +326,7 @@ func (ps *proxySet) pairInvite(ctx context.Context, invite lanInvite, device Dev
 	}
 	p := phone{Name: "DD-Remote", IP: invite.ip, Online: true, Route: "lan",
 		DisplayName: strings.TrimSpace(paired.PhoneName), Model: strings.TrimSpace(paired.PhoneModel)}
-	if addr, err := netip.ParseAddr(invite.ip); err == nil && tsaddr.IsTailscaleIP(addr) {
+	if addr, err := netip.ParseAddr(invite.ip); err == nil && tsaddr.IsTailscaleIP(addr) && invite.channel != "lan" {
 		p.Route = ""
 	}
 	// The host includes cross-network access only when its owner enabled it and it was ready at pairing time.
@@ -307,8 +340,8 @@ func (ps *proxySet) pairInvite(ctx context.Context, invite lanInvite, device Dev
 			}
 		}
 	}
-	if ps.pinFor(invite.ip) != invite.pin {
-		if err := ps.resetPin(invite.ip, invite.pin, false); err != nil {
+	if addr, _ := netip.ParseAddr(invite.ip); ps.pinFor(invite.ip) != invite.pin || virtualAddress(addr) && ps.hub.localRoute(addr) != (invite.channel == "lan") {
+		if err := ps.bindPin(invite.ip, invite.pin, false, invite.channel); err != nil {
 			return phone{}, err
 		}
 	}

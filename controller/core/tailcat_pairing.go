@@ -74,15 +74,38 @@ type tailcatPairingState struct {
 	Phone        *phone `json:"phone,omitempty"`
 }
 
+// The host binds an invitation to the first TCP peer, even before TLS or HTTP succeeds.
+// Retrying the same QR/link must keep that peer and the approval nonce.
+type tailcatAttempt struct {
+	invite   tailcatInvitation
+	identity key.NodePrivate
+	nonce    string
+	deadline time.Time
+}
+
 type tailcatPairing struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	state  tailcatPairingState
+	attempt *tailcatAttempt
+	expiry  *time.Timer
+	mu      sync.Mutex
+	cancel  context.CancelFunc
+	state   tailcatPairingState
+}
+
+// Caller holds mu.
+func (p *tailcatPairing) clearAttempt() {
+	if p.expiry != nil {
+		p.expiry.Stop()
+		p.expiry = nil
+	}
+	p.attempt = nil
 }
 
 func (p *tailcatPairing) stop(id string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if id == "" {
+		p.clearAttempt()
+	}
 	if (id == "" || id == p.state.ID) && p.cancel != nil {
 		p.cancel()
 		p.cancel = nil
@@ -106,10 +129,22 @@ func (ps *proxySet) startTailcatPairing(invite tailcatInvitation, device Device,
 	if p.cancel != nil {
 		p.cancel()
 	}
-	identity := key.NewNode()
-	nonce := randomHex(16)
+	a := p.attempt
+	if a == nil || a.invite != invite || !time.Now().Before(a.deadline) {
+		p.clearAttempt()
+		a = &tailcatAttempt{invite: invite, identity: key.NewNode(), nonce: randomHex(16), deadline: time.Now().Add(3 * time.Minute)}
+		p.attempt = a
+		p.expiry = time.AfterFunc(time.Until(a.deadline), func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.attempt == a {
+				p.clearAttempt()
+			}
+		})
+	}
+	identity, nonce := a.identity, a.nonce
 	state := tailcatPairingState{ID: randomHex(16), State: "connecting", Verification: tailcatVerification(invite, identity.Public().String(), nonce)}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithDeadline(context.Background(), a.deadline)
 	p.cancel, p.state = cancel, state
 	go func() {
 		defer cancel()
@@ -123,6 +158,25 @@ type tailcatPairingReply struct {
 }
 
 func (ps *proxySet) pollTailcatInvite(ctx context.Context, job string, invite tailcatInvitation, identity key.NodePrivate, nonce string, device Device, via string) {
+	p := &ps.tailcatPairing
+	body, err := json.Marshal(map[string]any{"nonce": nonce, "device": device, "via": via})
+	if err != nil {
+		p.update(job, "failed", nil)
+		return
+	}
+	for ctx.Err() == nil {
+		if ps.runTailcatPoll(ctx, job, invite, identity, body) {
+			return
+		}
+		// Drop stale relay sockets after repeated transport failures, preserving the
+		// identity already admitted by the Android listener.
+		sleepCtx(ctx, 1500*time.Millisecond)
+	}
+	p.update(job, "expired", nil)
+}
+
+// Returns false when the transport needs a fresh handshake.
+func (ps *proxySet) runTailcatPoll(ctx context.Context, job string, invite tailcatInvitation, identity key.NodePrivate, body []byte) bool {
 	p := &ps.tailcatPairing
 	client := &tailcat.Client{Server: invite.address, Key: identity, Logf: func(string, ...any) {}}
 	defer client.Close()
@@ -144,19 +198,21 @@ func (ps *proxySet) pollTailcatInvite(ctx context.Context, job string, invite ta
 				return errLANKeyMismatch
 			},
 		},
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return client.DialTCPPort(ctx, tailcatInvitePort)
+		// net/http detaches dial contexts from request cancellation. Bound the
+		// map fetch, relay handshake and TCP dial to this invitation as well.
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			attempt, cancel := context.WithTimeout(ctx, 16*time.Second)
+			defer cancel()
+			stop := context.AfterFunc(dialCtx, cancel)
+			defer stop()
+			return client.DialTCPPort(attempt, tailcatInvitePort)
 		},
 	}
 	defer transport.CloseIdleConnections()
-	httpClient := &http.Client{Transport: transport, Timeout: 9 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+	httpClient := &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	body, err := json.Marshal(map[string]any{"nonce": nonce, "device": device, "via": via})
-	if err != nil {
-		p.update(job, "failed", nil)
-		return
-	}
+	failures := 0
 	for ctx.Err() == nil {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://pairing.invalid/api/tailcat/pair", bytes.NewReader(body))
 		if err != nil {
@@ -166,35 +222,59 @@ func (ps *proxySet) pollTailcatInvite(ctx context.Context, job string, invite ta
 		res, err := httpClient.Do(req)
 		if errors.Is(err, errLANKeyMismatch) {
 			p.update(job, "mismatch", nil)
-			return
+			return true
 		}
-		if err == nil {
+		if err != nil {
+			failures++
+			p.mu.Lock()
+			if p.state.ID == job && p.state.State == "connecting" {
+				p.state.State = "retrying"
+			}
+			p.mu.Unlock()
+			if failures >= 2 || errors.Is(err, context.DeadlineExceeded) {
+				return false
+			}
+		} else {
 			var reply tailcatPairingReply
 			decodeErr := json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&reply)
 			res.Body.Close()
 			switch {
 			case res.StatusCode == http.StatusForbidden:
+				failures = 0
 				p.update(job, "expired", nil)
-				return
+				return true
 			case res.StatusCode == http.StatusOK && decodeErr == nil && reply.State == "paired":
+				failures = 0
 				p.mu.Lock()
 				if p.state.ID == job && ctx.Err() == nil {
 					phone, err := ps.saveTailcatPairing(invite.pin, identity, reply)
 					if err != nil {
 						p.state.State = "failed"
 					} else {
+						p.clearAttempt()
 						p.state.State, p.state.Phone = "paired", &phone
 					}
 				}
 				p.mu.Unlock()
-				return
+				return true
 			case res.StatusCode == http.StatusOK && decodeErr == nil && reply.State == "waiting":
+				failures = 0
 				p.update(job, "waiting", nil)
+			default:
+				failures++
+				p.mu.Lock()
+				if p.state.ID == job && p.state.State == "connecting" {
+					p.state.State = "retrying"
+				}
+				p.mu.Unlock()
+				if failures >= 2 {
+					return false
+				}
 			}
 		}
 		sleepCtx(ctx, 1500*time.Millisecond)
 	}
-	p.update(job, "expired", nil)
+	return false
 }
 
 func (p *tailcatPairing) update(id, status string, phone *phone) {

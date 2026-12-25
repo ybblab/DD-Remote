@@ -19,7 +19,18 @@ import (
 )
 
 const presenceLease = 15 * time.Second
+const tailcatPresenceLease = 30 * time.Second
+const presenceInterval = 5 * time.Second
 const presenceRefreshWait = 10 * time.Second
+
+func presenceLeaseFor(ip string) time.Duration {
+	addr, _ := netip.ParseAddr(ip)
+	if accountlessPrefix.Contains(addr) {
+		// Exceeds presenceTimeout(14s) + presenceInterval(5s) so a consistently slow Tailcat device stays online.
+		return tailcatPresenceLease
+	}
+	return presenceLease
+}
 
 type presenceResult uint8
 
@@ -41,7 +52,7 @@ func (h *hub) markPresent(ip string) {
 
 func (h *hub) markPresentLocked(ip string, now time.Time) {
 	wasOnline := now.Before(h.presence[ip])
-	h.presence[ip] = now.Add(presenceLease)
+	h.presence[ip] = now.Add(presenceLeaseFor(ip))
 	if !wasOnline {
 		h.publishSnapshotLocked()
 	}
@@ -78,9 +89,41 @@ func (h *hub) wakePresence() {
 }
 
 func (h *hub) watchPresence(ctx context.Context, targets func() []string, check func(context.Context, string) presenceResult) {
+	type probeDone struct {
+		ip     string
+		gen    uint64
+		result presenceResult
+	}
+	done := make(chan probeDone, 64)
+	inFlight := make(map[string]bool)
+	nextDue := make(map[string]time.Time)
+	pendingRefresh := make(map[string]bool)
 	var refresh chan struct{}
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	launch := func(ip string, gen uint64) {
+		inFlight[ip] = true
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			probe, cancel := context.WithTimeout(ctx, presenceTimeout(ip))
+			defer cancel()
+			result := check(probe, ip)
+			select {
+			case done <- probeDone{ip: ip, gen: gen, result: result}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
 	for ctx.Err() == nil {
 		addresses := targets()
+		active := make(map[string]bool, len(addresses))
+		for _, ip := range addresses {
+			active[ip] = true
+		}
+
 		h.mu.Lock()
 		now := time.Now()
 		generation := h.presenceGeneration
@@ -92,62 +135,98 @@ func (h *hub) watchPresence(ctx context.Context, targets func() []string, check 
 			}
 		}
 		for _, ip := range addresses {
-			if refresh != nil || !h.presenceChecked[ip] {
-				h.presenceChecking[ip] = true
-				changed = true
+			if inFlight[ip] {
+				continue
+			}
+			due, hasDue := nextDue[ip]
+			force := refresh != nil && pendingRefresh[ip]
+			if force || !h.presenceChecked[ip] || !hasDue || !now.Before(due) {
+				if force || !h.presenceChecked[ip] {
+					h.presenceChecking[ip] = true
+					changed = true
+				}
+				launch(ip, generation)
 			}
 		}
 		if changed {
 			h.publishSnapshotLocked()
 		}
+		// Compute the earliest next wakeup across per-device probe schedules and active lease expirations.
+		nextWake := now.Add(presenceInterval)
+		for ip := range active {
+			if !inFlight[ip] {
+				if due, ok := nextDue[ip]; ok && due.Before(nextWake) {
+					nextWake = due
+				}
+			}
+		}
+		for _, until := range h.presence {
+			if until.Before(nextWake) {
+				nextWake = until
+			}
+		}
 		h.mu.Unlock()
 
-		var checks sync.WaitGroup
-		for _, ip := range addresses {
-			checks.Go(func() {
-				probe, cancel := context.WithTimeout(ctx, presenceTimeout(ip))
-				defer cancel()
-				result := check(probe, ip)
-				h.mu.Lock()
-				defer h.mu.Unlock()
-				checking := h.presenceChecking[ip]
-				delete(h.presenceChecking, ip)
-				if h.presenceGeneration != generation || ctx.Err() != nil {
-					if checking {
-						h.publishSnapshotLocked()
-					}
-					return
-				}
-				h.presenceChecked[ip] = true
-				// Publish each answer as it arrives. A timeout keeps the last confirmed lease; an identity
-				// or authorization rejection invalidates it immediately.
-				switch result {
-				case presenceConfirmed:
-					now := time.Now()
-					checking = checking || !now.Before(h.presence[ip])
-					h.presence[ip] = now.Add(presenceLease)
-				case presenceRejected, presenceUnpaired:
-					if _, ok := h.presence[ip]; ok {
-						delete(h.presence, ip)
-						checking = true
-					}
-				}
-				if checking {
-					h.publishSnapshotLocked()
-				}
-			})
+		for ip := range nextDue {
+			if !active[ip] && !inFlight[ip] {
+				delete(nextDue, ip)
+			}
 		}
-		checks.Wait()
-
-		if refresh != nil {
+		for ip := range pendingRefresh {
+			if !active[ip] && !inFlight[ip] {
+				delete(pendingRefresh, ip)
+			}
+		}
+		if refresh != nil && len(pendingRefresh) == 0 {
 			close(refresh)
 			refresh = nil
 		}
 
-		timer := time.NewTimer(5 * time.Second)
+		wait := max(time.Until(nextWake), 0)
+		timer := time.NewTimer(wait)
 		select {
-		case refresh = <-h.presenceChecks:
+		case req := <-h.presenceChecks:
+			if refresh != nil {
+				close(refresh)
+			}
+			refresh = req
+			clear(pendingRefresh)
+			for _, ip := range targets() {
+				pendingRefresh[ip] = true
+			}
 		case <-h.presenceWake:
+		case ev := <-done:
+			delete(inFlight, ev.ip)
+			delete(pendingRefresh, ev.ip)
+			nextDue[ev.ip] = time.Now().Add(presenceInterval)
+			h.mu.Lock()
+			checking := h.presenceChecking[ev.ip]
+			delete(h.presenceChecking, ev.ip)
+			if h.presenceGeneration != ev.gen || ctx.Err() != nil {
+				if checking {
+					h.publishSnapshotLocked()
+				}
+				h.mu.Unlock()
+				continue
+			}
+			h.presenceChecked[ev.ip] = true
+			// Publish each answer as it arrives. A timeout keeps the last confirmed lease; an identity
+			// or authorization rejection invalidates it immediately.
+			switch ev.result {
+			case presenceConfirmed:
+				now := time.Now()
+				checking = checking || !now.Before(h.presence[ev.ip])
+				h.presence[ev.ip] = now.Add(presenceLeaseFor(ev.ip))
+			case presenceRejected, presenceUnpaired:
+				if _, ok := h.presence[ev.ip]; ok {
+					delete(h.presence, ev.ip)
+					checking = true
+				}
+			}
+			if checking {
+				h.publishSnapshotLocked()
+			}
+			h.mu.Unlock()
 		case <-timer.C:
 		case <-ctx.Done():
 		}
@@ -158,8 +237,8 @@ func (h *hub) watchPresence(ctx context.Context, targets func() []string, check 
 func presenceTimeout(ip string) time.Duration {
 	addr, _ := netip.ParseAddr(ip)
 	if accountlessPrefix.Contains(addr) {
-		// The first attempt includes relay registration, a WireGuard handshake, and HTTPS.
-		return 9 * time.Second
+		// Covers a 3s fast dial, Tailcat's 10s meow Ping, and TCP/TLS overhead on weak links.
+		return 14 * time.Second
 	}
 	return 6 * time.Second
 }
@@ -194,11 +273,11 @@ func (ps *proxySet) presenceTargets() []string {
 	targets := make([]string, 0, len(pins))
 	for ip, pin := range pins {
 		addr, _ := netip.ParseAddr(ip)
-		// A paired LAN address can answer before discovery. dialLan still requires an attached local subnet.
+		// A paired LAN address can answer before discovery. manual virtual LAN pairings use the system route.
 		if ps.tokens != nil && ps.tokens.get(pin) == "" {
 			continue
 		}
-		if active[ip] || lanAddress(addr) || (tsaddr.IsTailscaleIP(addr) && (tailnet == "starting" || tailnet == "running")) {
+		if active[ip] || ps.hub.localRoute(addr) || (tsaddr.IsTailscaleIP(addr) && (tailnet == "starting" || tailnet == "running")) {
 			targets = append(targets, ip)
 		}
 	}

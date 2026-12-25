@@ -110,6 +110,8 @@ func (c *Core) NetworkChanged() {
 
 // hub is what the pages show: the tailnet state, the phones, and events, pushed to every open page.
 type hub struct {
+	// Only explicit LAN pairings use the OS VPN for a shared-space address.
+	virtualLAN         sync.Map // netip.Addr -> struct{}
 	mu                 sync.Mutex
 	version            string
 	revision           uint64
@@ -197,7 +199,7 @@ func (h *hub) snapshotLocked() []byte {
 			listed[ip] = true
 			p := phone{IP: ip, Online: now.Before(h.presence[ip])}
 			p.Checking = !p.Online
-			if addr, _ := netip.ParseAddr(ip); lanAddress(addr) {
+			if addr, _ := netip.ParseAddr(ip); h.localRoute(addr) {
 				p.Route = "lan"
 			}
 			phones = append(phones, p)
@@ -205,7 +207,7 @@ func (h *hub) snapshotLocked() []byte {
 	}
 	for ip, until := range h.presence {
 		addr, _ := netip.ParseAddr(ip)
-		if !listed[ip] && now.Before(until) && lanAddress(addr) {
+		if !listed[ip] && now.Before(until) && h.localRoute(addr) {
 			phones = append(phones, phone{IP: ip, Route: "lan", Online: true})
 		}
 	}
@@ -888,7 +890,7 @@ func shellHandler(h *hub, key, shellHost, shellOrigin string, proxies *proxySet,
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 		defer cancel()
-		pin, err := proxies.probeKey(ctx, addr.String())
+		pin, err := proxies.probePairKey(ctx, addr.String(), body.Channel)
 		if err != nil {
 			http.Error(w, "local device not reachable", http.StatusBadGateway)
 			return
@@ -948,6 +950,7 @@ func shellHandler(h *hub, key, shellHost, shellOrigin string, proxies *proxySet,
 			return
 		}
 		invite.localOnly = body.Channel != ""
+		invite.channel = channel
 		p, err := proxies.pairInvite(ctx, invite, device())
 		if err != nil {
 			if errors.Is(err, errLANKeyMismatch) {
@@ -1017,7 +1020,7 @@ func shellHandler(h *hub, key, shellHost, shellOrigin string, proxies *proxySet,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if proxies.pinFor(body.IP) == "" {
-			ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+			ctx, cancel := context.WithTimeout(r.Context(), 14*time.Second)
 			pin, err := proxies.probeKey(ctx, body.IP)
 			cancel()
 			if err != nil {
@@ -1037,7 +1040,7 @@ func shellHandler(h *hub, key, shellHost, shellOrigin string, proxies *proxySet,
 		}
 		id, _ := netip.ParseAddr(body.IP)
 		expected := proxies.pinFor(body.IP)
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		target := proxies.findRoute(ctx, id, body.IP, expected, true)
 		cancel()
 		if target == nil || expected == "" || expected != proxies.pinFor(body.IP) {
@@ -1472,7 +1475,7 @@ func (p *proxy) probePath(ps *proxySet, networkChanged bool) {
 	p.mu.Lock()
 	ip, _ := netip.ParseAddr(p.target.Hostname())
 	tailcat := ps.accountless != nil && accountlessPrefix.Contains(ip)
-	tailnet := ps.server != nil && tsaddr.IsTailscaleIP(ip)
+	tailnet := ps.server != nil && tsaddr.IsTailscaleIP(ip) && !ps.hub.localRoute(ip)
 	if (!tailcat && !tailnet) || p.probeRunning ||
 		((networkChanged || tailcat) && p.active == 0) ||
 		(!networkChanged && now.Before(p.nextProbe)) {
@@ -1556,8 +1559,9 @@ type proxySet struct {
 	accountless    *accountlessStore
 	tailcatPairing tailcatPairing
 	closed         bool
-	pins           map[string]string // Immutable between writes, accessed under mu.
-	ports          map[string]int    // Retains each page's browser storage, accessed under mu.
+	pins           map[string]string    // Immutable between writes, accessed under mu.
+	lastUsed       map[string]time.Time // Most recent successful route selection per IP, accessed under mu.
+	ports          map[string]int       // Retains each page's browser storage, accessed under mu.
 	selected       netip.Addr        // The last tunnel opened by the controller window.
 }
 
@@ -1566,7 +1570,7 @@ func (ps *proxySet) dial(ctx context.Context, network, addr string) (net.Conn, e
 		return ps.dialFn(ctx, network, addr)
 	}
 	if endpoint, err := netip.ParseAddrPort(addr); err == nil {
-		if lanAddress(endpoint.Addr()) {
+		if ps.hub.localRoute(endpoint.Addr()) {
 			return dialLan(ctx, network, addr)
 		}
 		if accountlessPrefix.Contains(endpoint.Addr()) {
@@ -1638,11 +1642,15 @@ func proxyAuthMiddleware(proxyHost, proxyOrigin, shellOrigin, cookieName, cookie
 // probeKey completes a TLS-only handshake with the phone (sending zero HTTP bytes) to read its SPKI SHA-256
 // so the owner can verify the code in the trusted desktop shell before any remote HTML/JS is loaded.
 func (ps *proxySet) probeKey(ctx context.Context, ip string) (string, error) {
+	return ps.probePairKey(ctx, ip, "")
+}
+
+func (ps *proxySet) probePairKey(ctx context.Context, ip, channel string) (string, error) {
 	addr, target, err := phoneTarget(ip)
 	if err != nil {
 		return "", err
 	}
-	rawConn, err := ps.dial(ctx, "tcp", target.Host)
+	rawConn, err := ps.pairDial(channel)(ctx, "tcp", target.Host)
 	if err != nil {
 		return "", err
 	}
@@ -1864,10 +1872,10 @@ func (ps *proxySet) open(ip, name string) (int, string, error) {
 		DialTLSContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, _, _ := net.SplitHostPort(address)
 			endpoint, _ := netip.ParseAddr(host)
-			timeout := 8 * time.Second
+			timeout := 10 * time.Second
 			if accountlessPrefix.Contains(endpoint) {
-				// Leave time for Tailcat's relay handshake and then TLS to the phone.
-				timeout = 12 * time.Second
+				// Leave room for Tailcat's up-to-10s relay handshake plus WireGuard, TCP, and TLS on weak links.
+				timeout = 18 * time.Second
 			}
 			ctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
@@ -2009,6 +2017,10 @@ func (ps *proxySet) allPins() []pinnedPhone {
 
 // resetPin updates an address binding or forgets the device across all of its verified addresses.
 func (ps *proxySet) resetPin(ip, newPin string, forget bool) error {
+	return ps.bindPin(ip, newPin, forget, "")
+}
+
+func (ps *proxySet) bindPin(ip, newPin string, forget bool, channel string) error {
 	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
 	if err != nil || addr.Zone() != "" || !phoneEndpoint(addr) {
 		return errors.New("invalid device address")
@@ -2042,12 +2054,35 @@ func (ps *proxySet) resetPin(ip, newPin string, forget bool) error {
 			return err
 		}
 	}
-	data, _ := json.Marshal(pins)
+	// Store the route with the pin so a restart cannot silently change which
+	// network a manually paired 100.x address uses.
+	stored := make(map[string]string, len(pins))
+	for ip, pin := range pins {
+		a, _ := netip.ParseAddr(ip)
+		local := ps.hub.localRoute(a)
+		if a == addr && channel != "" {
+			local = channel == "lan"
+		}
+		if virtualAddress(a) && local {
+			ip = "lan:" + ip
+		}
+		stored[ip] = pin
+	}
+	data, _ := json.Marshal(stored)
 	if err := writeFileAtomic(file, data, 0o600); err != nil {
 		ps.mu.Unlock()
 		return err
 	}
 	ps.pins = pins
+	if ps.hub != nil {
+		for _, a := range affected {
+			if _, ok := stored["lan:"+a.String()]; ok {
+				ps.hub.virtualLAN.Store(a, struct{}{})
+			} else {
+				ps.hub.virtualLAN.Delete(a)
+			}
+		}
+	}
 	var closing []*proxy
 	for _, addr := range affected {
 		p := ps.byIP[addr]
@@ -2127,7 +2162,18 @@ func (ps *proxySet) pinsLocked() map[string]string {
 	if ps.pins == nil {
 		var stored map[string]string
 		if data, err := os.ReadFile(filepath.Join(ps.dir, "keys.json")); err == nil && json.Unmarshal(data, &stored) == nil {
-			ps.pins = stored
+			ps.pins = make(map[string]string, len(stored))
+			for ip, pin := range stored {
+				if raw, ok := strings.CutPrefix(ip, "lan:"); ok {
+					addr, err := netip.ParseAddr(raw)
+					if err != nil || !virtualAddress(addr) || ps.hub == nil {
+						continue
+					}
+					ps.hub.virtualLAN.Store(addr, struct{}{})
+					ip = addr.String()
+				}
+				ps.pins[ip] = pin
+			}
 		}
 		if ps.pins == nil {
 			ps.pins = map[string]string{}
