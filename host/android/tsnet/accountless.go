@@ -15,8 +15,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tailscale/tailcat"
@@ -41,7 +43,9 @@ func runAccountless(scanner *bufio.Scanner, dir, target, port, initialInterface 
 	var allowed tailcat.KeySet
 	server := &tailcat.Server{
 		Key: identity.Private, PresharedKey: identity.Public.PresharedKey,
-		AllowClient: allowed.Contains, Logf: func(string, ...any) {},
+		AllowClient: allowed.Contains, Logf: tailcatDiagLogger(func(line string) {
+			emit(map[string]any{"type": "diag", "msg": line})
+		}),
 		DERPMapCache: derpCache,
 	}
 	if len(identity.Public.Region) > 0 {
@@ -231,4 +235,39 @@ func routeChanged(before, after []byte, name string) bool {
 		return !bytes.Equal(before, after)
 	}
 	return !slices.Equal(a, b)
+}
+
+var (
+	diagMatch  = regexp.MustCompile(`(?i)magicsock|disco|derp|stun|call-me-maybe|endpoint|direct|meow|portmap`)
+	diagRedact = regexp.MustCompile(`(nodekey:|discokey:)([0-9a-f]{12})[0-9a-f]+`)
+)
+
+// tailcatDiagLogger forwards only rate-limited P2P/relay diagnostic lines with keys shortened.
+func tailcatDiagLogger(sink func(string)) func(string, ...any) {
+	var mu sync.Mutex
+	windowStart := time.Now()
+	count := 0
+	return func(format string, args ...any) {
+		msg := fmt.Sprintf(format, args...)
+		if !diagMatch.MatchString(msg) {
+			return
+		}
+		mu.Lock()
+		now := time.Now()
+		if now.Sub(windowStart) >= time.Minute {
+			windowStart = now
+			count = 0
+		}
+		if count >= 40 {
+			mu.Unlock()
+			return
+		}
+		count++
+		mu.Unlock()
+		msg = diagRedact.ReplaceAllString(msg, "${1}${2}…")
+		if len(msg) > 220 {
+			msg = msg[:220]
+		}
+		sink(msg)
+	}
 }

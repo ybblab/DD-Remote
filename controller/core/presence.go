@@ -284,12 +284,33 @@ func (ps *proxySet) presenceTargets() []string {
 	return targets
 }
 
+func (ps *proxySet) tailcatSessionRecentlyActive(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !accountlessPrefix.Contains(addr) || ps.accountless == nil {
+		return false
+	}
+	ps.mu.Lock()
+	p := ps.byIP[addr]
+	ps.mu.Unlock()
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	active := p.active > 0
+	p.mu.Unlock()
+	return active && ps.accountless.recentlyReceived(ip)
+}
+
 // Ask only previously paired hosts. The response carries no device metadata and renews no remote session.
 func (ps *proxySet) checkPresence(ctx context.Context, ip string) presenceResult {
 	pin := ps.pinFor(ip)
 	token := ps.tokens.get(pin)
 	if token == "" {
 		return presenceUnpaired
+	}
+	// Avoid opening a fresh TLS handshake every 5s over a relayed Tailcat tunnel while an active session receives traffic.
+	if ps.tailcatSessionRecentlyActive(ip) {
+		return presenceConfirmed
 	}
 	result := ps.awaitPresence(ctx, ip, pin, token)
 	if ps.pinFor(ip) != pin || ps.tokens.get(pin) != token {

@@ -254,6 +254,13 @@ class TailnetManager(
                             }
                             return@forEachLine
                         }
+                        if (accountless && line.contains("\"diag\"")) {
+                            val event = runCatching { JSONObject(line) }.getOrNull()
+                            if (event?.optString("type") == "diag") {
+                                Log.i(TAG, "tailcat: ${event.optString("msg").take(220)}")
+                                return@forEachLine
+                            }
+                        }
                         if (line.contains("\"peer_rejected\"")) onPeerRejected?.invoke()
                         _state.value = _state.value.after(line)
                     }

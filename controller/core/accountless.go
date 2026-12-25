@@ -8,12 +8,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -147,7 +149,13 @@ func (s *accountlessStore) client(id string) (*accountlessClient, error) {
 	}
 	client := s.clients[id]
 	if client == nil {
-		client = &accountlessClient{Client: &tailcat.Client{Server: peer.Addr, Key: peer.Key, Logf: func(string, ...any) {}}}
+		client = &accountlessClient{Client: &tailcat.Client{
+			Server: peer.Addr,
+			Key:    peer.Key,
+			Logf: tailcatDiagLogger(func(line string) {
+				log.Printf("tailcat diag: %s", line)
+			}),
+		}}
 		s.clients[id] = client
 		delete(s.misses, id)
 		delete(s.pathMisses, id)
@@ -325,6 +333,47 @@ func (h *hub) setTailcatPath(id, path string) {
 		p.TailcatPath = path
 		h.accountless[id] = p
 		h.publishSnapshotLocked()
+	}
+}
+
+func (s *accountlessStore) recentlyReceived(id string) bool {
+	s.mu.Lock()
+	client := s.clients[id]
+	s.mu.Unlock()
+	return client != nil && client.recentlyReceived()
+}
+
+var (
+	tailcatDiagMatch  = regexp.MustCompile(`(?i)magicsock|disco|derp|stun|call-me-maybe|endpoint|direct|meow|portmap`)
+	tailcatDiagRedact = regexp.MustCompile(`(nodekey:|discokey:)([0-9a-f]{12})[0-9a-f]+`)
+)
+
+func tailcatDiagLogger(sink func(string)) func(string, ...any) {
+	var mu sync.Mutex
+	windowStart := time.Now()
+	count := 0
+	return func(format string, args ...any) {
+		msg := fmt.Sprintf(format, args...)
+		if !tailcatDiagMatch.MatchString(msg) {
+			return
+		}
+		mu.Lock()
+		now := time.Now()
+		if now.Sub(windowStart) >= time.Minute {
+			windowStart = now
+			count = 0
+		}
+		if count >= 40 {
+			mu.Unlock()
+			return
+		}
+		count++
+		mu.Unlock()
+		msg = tailcatDiagRedact.ReplaceAllString(msg, "${1}${2}…")
+		if len(msg) > 220 {
+			msg = msg[:220]
+		}
+		sink(msg)
 	}
 }
 

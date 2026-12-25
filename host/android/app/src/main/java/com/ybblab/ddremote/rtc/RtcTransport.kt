@@ -39,6 +39,7 @@ class RtcTransport(private val context: Context) {
         val STUN_SERVERS = listOf(
             "stun:stun.chat.bilibili.com:3478",
             "stun:stun.cloudflare.com:3478",
+            "stun:stun.nextcloud.com:3478",
             "stun:stun.l.google.com:19302",
         )
     }

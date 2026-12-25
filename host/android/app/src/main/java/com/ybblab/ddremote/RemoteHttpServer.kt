@@ -874,10 +874,12 @@ class RemoteHttpServer(
 
     private fun handle(socket: SSLSocket, peerAddress: InetAddress, viaTailnet: Boolean, admission: ConnectionAdmission, lanEntry: LanListener?) {
         socket.use { client ->
-            client.soTimeout = UNAUTH_KEEPALIVE_TIMEOUT_MS
+            // Slow cross-network relays can need longer than the idle keep-alive window just to finish TLS.
+            client.soTimeout = TLS_HANDSHAKE_TIMEOUT_MS
             client.tcpNoDelay = true
             try {
                 client.startHandshake()
+                client.soTimeout = UNAUTH_KEEPALIVE_TIMEOUT_MS
                 val input = BufferedInputStream(client.inputStream)
                 val output = BufferedOutputStream(client.outputStream)
                 var preAuthRequests = 0
@@ -2697,6 +2699,7 @@ class RemoteHttpServer(
         private const val BRIDGE_AUTH_TIMEOUT_MS = 500
         private const val MAX_PENDING_HANDSHAKES = 16
         private const val HANDSHAKE_TIMEOUT_SECONDS = 10L
+        private const val TLS_HANDSHAKE_TIMEOUT_MS = 12_000
         private const val UNAUTH_KEEPALIVE_TIMEOUT_MS = 6_000
         private const val MAX_PREAUTH_KEEPALIVE_REQUESTS = 16
         private const val VIDEO_IDLE_TIMEOUT_MS = 30_000

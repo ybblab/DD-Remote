@@ -52,6 +52,10 @@ internal class RtcLink(
     private val signalingLock = Any()
     private val pendingRemoteIce = ArrayList<IceCandidate>()
     private val pendingLocalIce = ArrayList<IceCandidate>()
+    private val localCandCounts = LinkedHashMap<String, Int>()
+    private val remoteCandCounts = LinkedHashMap<String, Int>()
+    private var localCandLogged = 0
+    private var remoteCandLogged = 0
     private var remoteSet = false // Guarded by signalingLock.
     private var answerSent = false // Guarded by signalingLock.
 
@@ -63,6 +67,7 @@ internal class RtcLink(
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+            iceCandidatePoolSize = 2
         }
 
     private val peer: PeerConnection = factory.createPeerConnection(
@@ -70,18 +75,40 @@ internal class RtcLink(
         object : PeerConnection.Observer {
             override fun onSignalingChange(state: PeerConnection.SignalingState) {}
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
-                Log.d(TAG, "ice $state")
+                when (state) {
+                    PeerConnection.IceConnectionState.FAILED,
+                    PeerConnection.IceConnectionState.CONNECTED,
+                    PeerConnection.IceConnectionState.COMPLETED -> {
+                        val summary = synchronized(signalingLock) {
+                            "local=${formatCandCounts(localCandCounts)} remote=${formatCandCounts(remoteCandCounts)}"
+                        }
+                        Log.i(TAG, "ice $state $summary")
+                    }
+                    else -> Log.d(TAG, "ice $state")
+                }
                 // A lost path (the phone left Wi-Fi) shows as DISCONNECTED within seconds; FAILED comes much later.
                 // Until it recovers, video goes over the WebSocket.
                 iceUp = state == PeerConnection.IceConnectionState.CONNECTED ||
                     state == PeerConnection.IceConnectionState.COMPLETED
+                if (iceUp) logSelectedPair()
                 refreshReady()
                 if (state == PeerConnection.IceConnectionState.FAILED) reportFailure("phone ICE failed")
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {}
+            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
+                if (state == PeerConnection.IceGatheringState.COMPLETE) {
+                    val summary = synchronized(signalingLock) { formatCandCounts(localCandCounts) }
+                    Log.i(TAG, "ice gathering COMPLETE local=$summary")
+                }
+            }
             override fun onIceCandidate(candidate: IceCandidate) {
+                val desc = describeCandidate(candidate.sdp)
                 synchronized(signalingLock) {
+                    localCandCounts[desc] = (localCandCounts[desc] ?: 0) + 1
+                    if (localCandLogged < MAX_CANDIDATE_LOGS) {
+                        localCandLogged++
+                        Log.d(TAG, "ice local +$desc")
+                    }
                     if (answerSent) signalIce(candidate)
                     else if (pendingLocalIce.size < MAX_PENDING_ICE) pendingLocalIce.add(candidate)
                 }
@@ -211,16 +238,41 @@ internal class RtcLink(
     }
 
     fun addIce(message: JSONObject) {
+        val sdp = message.optString("candidate")
+        val desc = describeCandidate(sdp)
         val candidate = IceCandidate(
-            message.optString("sdpMid"), message.optInt("sdpMLineIndex"), message.optString("candidate"),
+            message.optString("sdpMid"), message.optInt("sdpMLineIndex"), sdp,
         )
         synchronized(signalingLock) {
+            remoteCandCounts[desc] = (remoteCandCounts[desc] ?: 0) + 1
+            if (remoteCandLogged < MAX_CANDIDATE_LOGS) {
+                remoteCandLogged++
+                Log.d(TAG, "ice remote +$desc")
+            }
             if (!remoteSet) {
                 if (pendingRemoteIce.size < MAX_PENDING_ICE) pendingRemoteIce.add(candidate)
                 return
             }
         }
         applyIce(candidate)
+    }
+
+    private fun logSelectedPair() {
+        runCatching {
+            peer.getStats { report ->
+                val map = report.statsMap
+                val pairId = map.values.firstOrNull { it.type == "transport" }
+                    ?.members?.get("selectedCandidatePairId") as? String
+                val pair = pairId?.let { map[it] } ?: map.values.firstOrNull {
+                    it.type == "candidate-pair" && it.members["state"] == "succeeded" &&
+                        (it.members["nominated"] == true || it.members["selected"] == true)
+                } ?: return@getStats
+                val local = map[pair.members["localCandidateId"] as? String]
+                val remote = map[pair.members["remoteCandidateId"] as? String]
+                val rttMs = ((pair.members["currentRoundTripTime"] as? Number)?.toDouble()?.times(1000.0))?.toInt()
+                Log.i(TAG, "ice selected local=${describeStatsCandidate(local?.members)} remote=${describeStatsCandidate(remote?.members)} rttMs=${rttMs ?: -1}")
+            }
+        }
     }
 
     private fun signalIce(candidate: IceCandidate) {
@@ -310,9 +362,39 @@ internal class RtcLink(
     companion object {
         private const val TAG = "RemoteRtc"
         private const val MAX_PENDING_ICE = 256
+        private const val MAX_CANDIDATE_LOGS = 20
         private const val MAX_CONTROL_BYTES = 512 * 1024
         const val VIDEO_QUEUE_MS = 150L
         fun videoQueueBytes(bitrate: Int) = (bitrate * VIDEO_QUEUE_MS / 8_000).coerceIn(32 * 1024L, 256 * 1024L)
         const val MAX_AUDIO_BUFFERED_BYTES = 32 * 1024L
+
+        private fun formatCandCounts(counts: Map<String, Int>): String =
+            if (counts.isEmpty()) "none" else counts.entries.joinToString(",") { "${it.key}=${it.value}" }
+
+        private fun addressFamily(address: String): String = when {
+            address.endsWith(".local", ignoreCase = true) -> "mdns"
+            address.contains(':') -> "v6"
+            address.isNotEmpty() -> "v4"
+            else -> "unknown"
+        }
+
+        private fun describeStatsCandidate(members: Map<String, Any>?): String {
+            if (members == null) return "unknown"
+            val typ = members["candidateType"]?.toString() ?: "unknown"
+            val proto = members["protocol"]?.toString()?.lowercase() ?: "unknown"
+            val addr = (members["address"] ?: members["ip"])?.toString().orEmpty()
+            return "$typ:${addressFamily(addr)}:$proto"
+        }
+
+        // Summarizes candidate metadata without logging raw IP addresses.
+        internal fun describeCandidate(sdp: String): String {
+            val tokens = sdp.trim().split(Regex("\\s+"))
+            if (tokens.size < 8) return "malformed"
+            val proto = tokens[2].lowercase()
+            val addr = tokens[4]
+            val typIdx = tokens.indexOf("typ")
+            val typ = if (typIdx >= 0 && typIdx + 1 < tokens.size) tokens[typIdx + 1].lowercase() else "unknown"
+            return "$typ:${addressFamily(addr)}:$proto"
+        }
     }
 }

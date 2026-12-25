@@ -108,7 +108,7 @@
       privIntro: 'DD远程 让你用自己的设备控制自己的 Android 设备。以下是本地保存的内容与数据流向说明。',
       priv1Title: '账号与数据收集', priv1Body: '不在同一网络时，DD远程 通过你的 Tailscale 账号让设备互相找到；同一 Wi‑Fi 下可以不登录。DD远程 不收集你的画面、操作或个人信息。',
       priv2Title: '设备间端到端加密传输', priv2Body: '画面和操作在 Android 设备与已配对的控制端之间端到端加密传输。',
-      priv3Title: '用到的外部网络服务', priv3Body: '跨网连接使用 Tailscale 服务或公共中继来让设备相互找到，服务会处理网络地址。建立直连时，会向公共 STUN 服务器（哔哩哔哩、Cloudflare、Google）查询公网地址，它们看不到画面和操作。',
+      priv3Title: '用到的外部网络服务', priv3Body: '跨网连接使用 Tailscale 服务或公共中继来让设备相互找到，服务会处理网络地址。建立直连时，会向公共 STUN 服务器（哔哩哔哩、Cloudflare、Nextcloud、Google）查询公网地址，它们看不到画面和操作。',
       priv4Title: '保存在本地的内容', priv4Body: '配对令牌和已信任的安全校验码只保存在你自己的设备上，取消配对或移除信任后立即清除。',
       controllerDevice: '当前控制端',
     },
@@ -215,7 +215,7 @@
       privIntro: 'DD-Remote lets your own devices control your Android device. Here is what stays local, where traffic goes, and who can see it.',
       priv1Title: 'Account and data collection', priv1Body: 'On different networks, DD-Remote uses your Tailscale account so your devices can find each other; on the same Wi‑Fi no sign-in is needed. DD-Remote does not collect your screen, input or personal data.',
       priv2Title: 'End-to-end encrypted between your devices', priv2Body: 'Screen video and input are end-to-end encrypted between the Android device and the paired controller.',
-      priv3Title: 'External network services used', priv3Body: 'Cross-network connections use Tailscale services or a public relay to help devices find each other. These services process network addresses. To set up a direct connection, public STUN servers (Bilibili, Cloudflare and Google) are asked for public addresses; they never see the screen or input.',
+      priv3Title: 'External network services used', priv3Body: 'Cross-network connections use Tailscale services or a public relay to help devices find each other. These services process network addresses. To set up a direct connection, public STUN servers (Bilibili, Cloudflare, Nextcloud and Google) are asked for public addresses; they never see the screen or input.',
       priv4Title: 'Stored locally', priv4Body: 'Pairing tokens and trusted verification codes stay only on your devices and are deleted as soon as you unpair or remove trust.',
       controllerDevice: 'This controller',
     }
@@ -1510,9 +1510,12 @@
 
   // ---- transport: WebRTC data channels when they come up, the WebSocket otherwise.
   // The data channel gives a lost packet a short chance to recover and drops it past its deadline.
-  const RTC_SIGNAL_TIMEOUT_MS = 12000, RTC_ICE_TIMEOUT_MS = 30000, RTC_RETRY_MS = 1800;
+  const RTC_SIGNAL_TIMEOUT_MS = 12000, RTC_ICE_TIMEOUT_MS = 30000;
+  const RTC_RETRY_BASE_MS = 2000, RTC_RETRY_MAX_MS = 30000;
   const RTC_CONTROL_TIMEOUT_MS = 4000, RTC_CONTROL_BUFFER_LIMIT = 32 * 1024;
-  const RTC_DISCONNECT_GRACE_MS = 750, RTC_PATH_PROBE_MS = 1200;
+  const RTC_DISCONNECT_GRACE_MS = 2500, RTC_PATH_PROBE_MS = 1200;
+  const MAX_UNSENT_ICE = 64;
+  let rtcFailCount = 0;
   let lastRtcAt = 0;
   let rtc = null, rtcId = 0, rtcRetry = 0;
   const frames = new Map(); // frameId -> chunks
@@ -1651,8 +1654,24 @@
   }
 
   function sendRtcSignal(attempt, type, fields = {}) {
-    if (ws !== attempt.socket || !live()) return false;
-    try { ws.send(JSON.stringify({ type, rtcId: attempt.id, ...fields })); return true; } catch (_) { return false; }
+    if (ws !== attempt.socket || !live()) {
+      if (type === 'rtc_ice' && attempt.unsentIce && attempt.unsentIce.length < MAX_UNSENT_ICE) {
+        attempt.unsentIce.push(fields);
+      }
+      return false;
+    }
+    try { ws.send(JSON.stringify({ type, rtcId: attempt.id, ...fields })); return true; } catch (_) {
+      if (type === 'rtc_ice' && attempt.unsentIce && attempt.unsentIce.length < MAX_UNSENT_ICE) {
+        attempt.unsentIce.push(fields);
+      }
+      return false;
+    }
+  }
+
+  function flushUnsentIce(attempt) {
+    if (!attempt?.unsentIce?.length || ws !== attempt.socket || !live()) return;
+    const queued = attempt.unsentIce.splice(0, attempt.unsentIce.length);
+    for (const ice of queued) sendRtcSignal(attempt, 'rtc_ice', ice);
   }
 
   function flushLocalIce(attempt) {
@@ -1774,13 +1793,13 @@
 
   function beginRtc() {
     if (!live() || rtc || typeof RTCPeerConnection !== 'function') return;
-    const attempt = { id: ++rtcId, socket: ws, localIce: [], remoteIce: [] };
+    const attempt = { id: ++rtcId, socket: ws, localIce: [], remoteIce: [], unsentIce: [] };
     rtc = attempt;
     attempt.timeout = setTimeout(() => retryRtc(attempt, 'SDP exchange timed out'), RTC_SIGNAL_TIMEOUT_MS);
     startRtc(attempt);
   }
 
-  function retryRtc(attempt, reason, delay = RTC_RETRY_MS) {
+  function retryRtc(attempt, reason, delay) {
     if (rtc !== attempt) return;
     if (attempt) {
       console.debug('WebRTC retry:', reason);
@@ -1791,7 +1810,9 @@
     if (!live()) return;
     if (attempt?.authed && preferH264) requestKeyFrame();
     updateQuality();
-    rtcRetry = setTimeout(() => { if (ws === socket) beginRtc(); }, delay);
+    const wait = delay !== undefined ? delay : Math.min(RTC_RETRY_MAX_MS, RTC_RETRY_BASE_MS * (2 ** Math.min(rtcFailCount, 4)));
+    if (delay === undefined) rtcFailCount++;
+    rtcRetry = setTimeout(() => { if (ws === socket) beginRtc(); }, wait);
   }
 
   function refreshRtcReady(attempt) {
@@ -1803,6 +1824,7 @@
     attempt.disconnectedTimer = null;
     if (attempt.ready) return;
     attempt.ready = true;
+    rtcFailCount = 0;
     lastRtcAt = performance.now();
     clearTimeout(attempt.timeout);
     if (temporaryJpeg) {
@@ -1817,7 +1839,7 @@
 
   async function startRtc(attempt) {
     try {
-      const pc = new RTCPeerConnection({ iceServers });
+      const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 2 });
       attempt.pc = pc;
       const ctl = attempt.ctl = pc.createDataChannel('ctl');
       const video = attempt.video = pc.createDataChannel('video', { ordered: false, maxPacketLifeTime: 220 });
@@ -1939,7 +1961,7 @@
     fallBackDirectVideo(attempt);
     const restarting = attempt.restarting || attempt.remoteSet;
     if (restarting) restartRtcIce(attempt);
-    attempt.disconnectedTimer = setTimeout(() => retryRtc(attempt, 'ICE disconnected', 300), restarting ? 6500 : 2200);
+    attempt.disconnectedTimer = setTimeout(() => retryRtc(attempt, 'ICE disconnected'), restarting ? 6500 : 2200);
   }
 
   function pathChanged(networkChanged = false) {
@@ -2140,7 +2162,7 @@
   }
 
   // Measure control and direct paths separately: old video packets cannot keep a dead control link alive.
-  const CONTROL_TIMEOUT_MS = 8500, SIGNAL_TIMEOUT_MS = 15000, CONNECT_TIMEOUT_MS = 19000, VIDEO_CONNECT_TIMEOUT_MS = 10000, HANDOVER_PROBE_MS = 2500;
+  const CONTROL_TIMEOUT_MS = 8500, RELAY_CONTROL_TIMEOUT_MS = 14000, SIGNAL_TIMEOUT_MS = 15000, CONNECT_TIMEOUT_MS = 19000, VIDEO_CONNECT_TIMEOUT_MS = 10000, HANDOVER_PROBE_MS = 2500;
   const VIDEO_QUIET_MS = 6000, VIDEO_KEYFRAME_TIMEOUT_MS = 4500;
   let lastControlAt = 0, connectTimer = null, connectingSince = 0;
   let handoverTimer = null, handoverPingAt = 0;
@@ -2184,7 +2206,9 @@
     // The selected pair can change without a new ICE connection-state event.
     if (rtc?.ready && !document.hidden && now - rtc.pathCheckedAt >= 6000) detectRtcPath(rtc);
     if (!engineRecovering && rtc?.ready && now - lastRtcAt > 5800) suspendRtc(rtc);
-    const timeout = rtcControl() ? SIGNAL_TIMEOUT_MS : CONTROL_TIMEOUT_MS;
+    const phone = devices.find(p => p.ip === currentIp);
+    const tailcatRelayed = phone?.route === 'accountless' && phone.tailcatPath !== 'direct';
+    const timeout = rtcControl() ? SIGNAL_TIMEOUT_MS : tailcatRelayed ? RELAY_CONTROL_TIMEOUT_MS : CONTROL_TIMEOUT_MS;
     if (live() && now - lastControlAt > timeout) { relink(); return; }
     const ping = JSON.stringify({ type: 'ping', t: now });
     if (live()) ws.send(ping);
@@ -2417,9 +2441,13 @@
         const resumed = resumeSession === msg.session;
         if (resumed) {
           if (rtc && !rtc.ready && !rtc.remoteSet && !rtc.restarting) closeRtc();
-          if (rtc) rtc.socket = socket;
+          if (rtc) {
+            rtc.socket = socket;
+            flushUnsentIce(rtc);
+          }
           if (msg.mediaRebind) closeVideoSocket();
         } else if (resumeSession) {
+          rtcFailCount = 0;
           closeRtc();
           closeVideoSocket();
           resetDecoder();
