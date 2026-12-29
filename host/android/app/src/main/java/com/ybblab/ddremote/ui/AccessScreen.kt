@@ -3,10 +3,9 @@
 
 package com.ybblab.ddremote.ui
 
-import android.Manifest
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
@@ -61,7 +60,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -128,7 +126,7 @@ fun AccessContent(
         onDispose { lifecycle.lifecycle.removeObserver(observer) }
     }
     val notifications = remember(refresh) {
-        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
     }
     val developer = remember(refresh) { isDeveloperOptionsEnabled(context) }
     val batteryUnrestricted = remember(refresh) { isBatteryUnrestricted(context) }

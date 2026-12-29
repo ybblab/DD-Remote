@@ -69,7 +69,7 @@ class RemoteService : Service() {
                 }
                 PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED -> {
                     // Leaving Light Doze: Android 13+ already blocks background traffic during light idle.
-                    if (!getSystemService(PowerManager::class.java).isDeviceLightIdleMode) nudgeTunnels()
+                    if (Build.VERSION.SDK_INT >= 33 && !getSystemService(PowerManager::class.java).isDeviceLightIdleMode) nudgeTunnels()
                     return
                 }
                 else -> return
@@ -90,7 +90,7 @@ class RemoteService : Service() {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
-            addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
+            if (Build.VERSION.SDK_INT >= 33) addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
         }
         androidx.core.content.ContextCompat.registerReceiver(
             this, screenReceiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
@@ -389,7 +389,7 @@ class RemoteService : Service() {
         runCatching {
             val power = getSystemService(PowerManager::class.java) ?: return
             val batteryOptimized = !power.isIgnoringBatteryOptimizations(packageName)
-            val standbyRestricted = power.isLowPowerStandbyEnabled &&
+            val standbyRestricted = Build.VERSION.SDK_INT >= 33 && power.isLowPowerStandbyEnabled &&
                 (Build.VERSION.SDK_INT < 34 || !power.isExemptFromLowPowerStandby)
             if (batteryOptimized || standbyRestricted) {
                 android.util.Log.w("DDRemote", "Screen-off network may be restricted " +

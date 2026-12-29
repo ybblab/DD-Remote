@@ -25,6 +25,20 @@ New Android Host and Controller APKs include `arm64-v8a` and `x86_64`. Android s
 (cd controller/core && go vet ./...)
 ```
 
+### Experimental Android 12 Host
+
+Regular builds still require Android 13. To try Android 12 or 12L (API 31 or 32), build both the embedded Tailscale helper and the Host in the same environment.
+
+```sh
+(
+  export DDREMOTE_ANDROID12=1
+  scripts/build-tsnet.sh
+  host/android/gradlew -p host/android :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+)
+```
+
+Keep the phone awake and unlocked on Android 12. The virtual display shares the phone's power group, and Android cannot target input events to a UID. See the [security limitations](../../SECURITY.md#android-12) before use. To switch back, rerun both commands in the Host row above with `DDREMOTE_ANDROID12` unset.
+
 GitHub Actions packages official distributions from the public release tag with `scripts/dist.sh`. Get the packages and checksums from [GitHub Releases](https://github.com/ybblab/DD-Remote/releases). The iOS IPA requires [self-signing](ios-install.md).
 
 ### Updating the desktop controller manually

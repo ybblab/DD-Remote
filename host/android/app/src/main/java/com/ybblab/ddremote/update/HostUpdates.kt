@@ -5,6 +5,7 @@ package com.ybblab.ddremote.update
 
 import android.content.Context
 import androidx.core.content.edit
+import com.ybblab.ddremote.BoundedInput
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -112,7 +113,7 @@ internal class HostUpdates(context: Context) {
                         when (connection.responseCode) {
                             404 -> HostUpdateState(UpdateStatus.NO_RELEASE)
                             200 -> {
-                                val bytes = connection.inputStream.use { it.readNBytes(MAX_MANIFEST + 1) }
+                                val bytes = connection.inputStream.use { BoundedInput.readAtMost(it, MAX_MANIFEST + 1) }
                                 if (bytes.size > MAX_MANIFEST) HostUpdateState(UpdateStatus.INVALID)
                                 else bytes.toString(Charsets.UTF_8).let {
                                     readManifest(it).also { result -> if (result.status != UpdateStatus.INVALID) body = it }

@@ -9,6 +9,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -256,7 +257,10 @@ fun WelcomeScreen(onStart: () -> Unit) {
             Spacer(Modifier.height(30.dp))
             StepHeader(stringResource(R.string.ui_welcome_title), stringResource(R.string.ui_welcome_body))
             Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                WelcomeDetail(RemoteIcons.Smartphone, R.string.ui_feature_private_title, R.string.ui_feature_private_desc)
+                WelcomeDetail(RemoteIcons.Smartphone, R.string.ui_feature_private_title,
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) R.string.ui_feature_private_desc_android12
+                    else R.string.ui_feature_private_desc,
+                )
                 WelcomeDetail(RemoteIcons.Shield, R.string.ui_feature_yours_title, R.string.ui_feature_yours_desc)
             }
         }

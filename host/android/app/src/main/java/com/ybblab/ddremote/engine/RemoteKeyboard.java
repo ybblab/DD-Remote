@@ -7,6 +7,8 @@ import android.content.ComponentName;
 import android.provider.Settings;
 import android.util.Log;
 
+import com.ybblab.ddremote.BoundedInput;
+
 import java.io.File;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -137,7 +139,7 @@ final class RemoteKeyboard {
                 return null;
             }
             try (InputStream output = process.getInputStream()) {
-                String text = new String(output.readNBytes(4096), StandardCharsets.UTF_8).trim();
+                String text = new String(BoundedInput.readAtMost(output, 4096), StandardCharsets.UTF_8).trim();
                 if (process.exitValue() == 0) return text;
                 Log.w(TAG, String.join(" ", args) + ": " + text);
             }

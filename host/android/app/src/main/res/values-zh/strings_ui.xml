@@ -19,6 +19,7 @@
     <string name="ui_platform_linux">Linux</string>
     <string name="ui_platform_android">Android</string>
     <string name="ui_feature_private_title">独立屏幕</string>
+    <string name="ui_feature_private_desc_android12">请保持手机亮屏并解锁，锁屏后远程操作会暂停。</string>
     <string name="ui_feature_private_desc">远程时，手机屏幕可以锁定。</string>
     <string name="ui_feature_yours_title">设备授权</string>
     <string name="ui_feature_yours_desc">只允许已授权的设备连接。</string>

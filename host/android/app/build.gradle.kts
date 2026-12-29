@@ -13,7 +13,8 @@ android {
     ndkVersion = "28.2.13676358"
     defaultConfig {
         applicationId = "com.ybblab.ddremote"
-        minSdk = 33
+        // Keep regular builds on Android 13 until the Android 12 restrictions are acceptable.
+        minSdk = if (providers.environmentVariable("DDREMOTE_ANDROID12").orNull == "1") 31 else 33
         resourceConfigurations += listOf("en", "zh")
         targetSdk = 35
         versionCode = 11

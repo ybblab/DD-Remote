@@ -19,6 +19,7 @@
     <string name="ui_platform_linux">Linux</string>
     <string name="ui_platform_android">Android</string>
     <string name="ui_feature_private_title">Separate screen</string>
+    <string name="ui_feature_private_desc_android12">Keep this phone awake and unlocked. Remote input pauses when the phone locks.</string>
     <string name="ui_feature_private_desc">Your phone screen can stay locked.</string>
     <string name="ui_feature_yours_title">Device approval</string>
     <string name="ui_feature_yours_desc">Only approved devices can connect.</string>

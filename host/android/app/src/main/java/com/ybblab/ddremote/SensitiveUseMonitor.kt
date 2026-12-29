@@ -4,7 +4,6 @@
 package com.ybblab.ddremote
 
 import android.content.Context
-import android.content.pm.PackageManager
 import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
@@ -90,7 +89,7 @@ class SensitiveUseMonitor(private val context: Context, private val log: Connect
 
     private fun label(packageName: String): String = runCatching {
         val pm = context.packageManager
-        pm.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0)).loadLabel(pm).toString()
+        pm.getApplicationInfo(packageName, 0).loadLabel(pm).toString()
     }.getOrDefault(packageName).ifBlank { packageName }
 
     companion object {

@@ -6,6 +6,7 @@ package com.ybblab.ddremote.ui
 import android.app.LocaleManager
 import android.content.Context
 import android.graphics.drawable.Drawable
+import android.os.Build
 import android.os.LocaleList
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
@@ -87,7 +88,6 @@ fun SettingsScreen(
         tailnet.status == TailnetState.Status.RUNNING || accountless.status == TailnetState.Status.RUNNING -> Ink.live
         else -> null
     }
-    val currentLangTag = currentLanguageTag(context)
 
     SubScreen(stringResource(R.string.ui_settings), onBack = onBack) { padding ->
         Column(Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -117,8 +117,10 @@ fun SettingsScreen(
             }
             GroupTitle(stringResource(R.string.ui_settings_group_general), Modifier.padding(top = 20.dp))
             Card {
-                SettingRow(RemoteIcons.Languages, stringResource(R.string.ui_language_title), value = languageLabel(currentLangTag), onClick = onOpenLanguage)
-                SettingDivider()
+                if (Build.VERSION.SDK_INT >= 33) {
+                    SettingRow(RemoteIcons.Languages, stringResource(R.string.ui_language_title), value = languageLabel(currentLanguageTag(context)), onClick = onOpenLanguage)
+                    SettingDivider()
+                }
                 SettingRow(
                     RemoteIcons.Info, stringResource(R.string.ui_about),
                     value = availableVersion?.let { stringResource(R.string.update_available, it) } ?: versionName(app),
@@ -140,6 +142,7 @@ internal val APP_LANGUAGES = listOf(
 )
 
 internal fun currentLanguageTag(context: Context): String {
+    if (Build.VERSION.SDK_INT < 33) return ""
     val locales = context.getSystemService(LocaleManager::class.java)?.applicationLocales
     if (locales == null || locales.isEmpty) return ""
     val tag = locales.toLanguageTags()
@@ -151,6 +154,7 @@ internal fun currentLanguageTag(context: Context): String {
 }
 
 internal fun setLanguageTag(context: Context, tag: String) {
+    if (Build.VERSION.SDK_INT < 33) return
     val lm = context.getSystemService(LocaleManager::class.java) ?: return
     lm.applicationLocales = if (tag.isEmpty()) LocaleList.getEmptyLocaleList() else LocaleList.forLanguageTags(tag)
 }

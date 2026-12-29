@@ -103,7 +103,7 @@ internal fun Context.selfTestComponent(): ComponentName? {
     if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return null
     val component = ComponentName(packageName, "$packageName.TestActivity")
     return try {
-        packageManager.getActivityInfo(component, PackageManager.ComponentInfoFlags.of(0))
+        packageManager.getActivityInfo(component, 0)
         component
     } catch (_: PackageManager.NameNotFoundException) {
         null

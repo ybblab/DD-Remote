@@ -77,7 +77,7 @@ Be clear about these guarantees and limits:
 - **No log upload to Tailscale.** Both embedded Tailscale nodes run with `TS_NO_LOGS_NO_SUPPORT`, so they never
   send logs to Tailscale's log server. Tailscale's coordination server still learns which devices are in your
   tailnet, as with any Tailscale client.
-- **The virtual display stays unlocked** while a session runs, so the phone's lock screen does not protect it.
+- **On Android 13 and later the virtual display stays unlocked** while a session runs, so the phone's lock screen does not protect it.
   Only allow apps you are comfortable operating remotely. Banking and password-manager apps often set
   `FLAG_SECURE` and show a black picture, which is by design and not a bug.
 - **Cross-network UDP probing.** Sessions over Tailscale automatically include public STUN servers to attempt
@@ -87,7 +87,8 @@ Be clear about these guarantees and limits:
   ADB port 5555, which other devices on the same Wi-Fi can reach. Prefer Wireless debugging (TLS-paired) or
   Shizuku, and turn ADB port 5555 off immediately if you ever use it temporarily on a trusted network.
 - **App allowlist scope.** Choose each app explicitly. DD-Remote checks visible task ownership before forwarding
-  video and directs input to the allowed foreground app's Android UID on the virtual display. Removing an app ends
+  video. On Android 13 and later, it directs input to the allowed foreground app's UID on the virtual display.
+  See [Android 12](#android-12) for the experimental build's limitations. Removing an app ends
   active sessions. Android governs inter-app navigation and system windows. An allowed app can display data
   obtained from other apps through Android APIs or its own network.
 - **Virtual-space playback.** The engine forwards media, game and default playback from allowed apps with tasks
@@ -97,5 +98,17 @@ Be clear about these guarantees and limits:
   away from the Android speaker. The engine releases the route when the last unlocked listener leaves.
 - **Data kept on the phone.** Global media volume and app notifications are outside remote control. The phone still
   shows its own DD-Remote safety notifications.
+
+### Android 12
+
+The [opt-in Host build](docs/en/build.md#experimental-android-12-host) uses a secondary display in the phone's
+power group on Android 12 and 12L. Keep the phone awake and unlocked. For each injected event the engine
+checks the display, lock state, allowed foreground package and UID. Android 12 cannot enforce a target UID
+during dispatch. If focus changes after the check, another window on that display could receive the event.
+Use this build only for attended testing with non-sensitive apps.
+
+Android 12 和 12L 的[试验性被控端](docs/zh-CN/build.md#试验性-android-12-被控端)与手机共用电源组，需要保持亮屏和解锁。
+引擎会在注入事件前检查目标屏幕、锁屏状态、前台应用白名单和 UID。系统在分发事件时无法限定目标 UID，
+检查后若焦点变化，同一虚拟屏上的其他窗口可能收到该事件。请仅在有人看管时用非敏感应用测试。
 
 Only the latest release receives security fixes. / 只有最新版本会收到安全修复。

@@ -21,5 +21,7 @@ build() { # abi goarch cc
     go build -trimpath -ldflags "-s -w" -o "$root/host/android/app/src/main/jniLibs/$1/libtsnet.so" .)
   echo "built $1"
 }
-build arm64-v8a arm64 aarch64-linux-android33-clang
-build x86_64 amd64 x86_64-linux-android33-clang
+api=33
+if [ "${DDREMOTE_ANDROID12:-}" = 1 ]; then api=31; fi
+build arm64-v8a arm64 "aarch64-linux-android${api}-clang"
+build x86_64 amd64 "x86_64-linux-android${api}-clang"

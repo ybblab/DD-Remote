@@ -25,6 +25,20 @@ Android 构建使用 Gradle Wrapper。请配置 `ANDROID_HOME`，或在 Android 
 (cd controller/core && go vet ./...)
 ```
 
+### 试验性 Android 12 被控端
+
+默认构建仍要求 Android 13。要试用 Android 12 或 12L（API 31、32），请在同一环境下编译内置 Tailscale 和被控端。
+
+```sh
+(
+  export DDREMOTE_ANDROID12=1
+  scripts/build-tsnet.sh
+  host/android/gradlew -p host/android :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+)
+```
+
+Android 12 上请保持手机亮屏并解锁。虚拟屏与手机共用电源组，系统也不支持按目标 UID 分发输入事件。使用前请阅读[安全限制](../../SECURITY.md#android-12)。切回默认构建时，请在未设置 `DDREMOTE_ANDROID12` 的环境下重新执行上表中的两条构建命令。
+
 GitHub Actions 根据公开版本标签运行 `scripts/dist.sh`，生成正式安装包。安装包和校验值从 [GitHub Releases](https://github.com/ybblab/DD-Remote/releases) 下载。iOS IPA 需要[自签](ios-install.md)。
 
 ### 手动更新桌面控制端

@@ -3,9 +3,11 @@
 
 package com.ybblab.ddremote.engine;
 
+import com.ybblab.ddremote.BoundedInput;
 import com.ybblab.ddremote.RemoteInputMethod;
 
 import android.app.ActivityManager;
+import android.app.KeyguardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -21,6 +23,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
@@ -419,9 +422,12 @@ final class VirtualDisplayController {
                     deviceKeyboard = vdmDisplay.deviceKeyboard;
                 }
             }
+            // On Android 12 attaching a surface later leaves the display OFF until
+            // the asynchronous state update reaches our shared power group.
+            Surface initialSurface = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ? pipe.surface : null;
             if (created == null) {
                 created = dm.createVirtualDisplay(
-                        DISPLAY_NAME, this.width, this.height, density, null, flags, state, mainHandler);
+                        DISPLAY_NAME, this.width, this.height, density, initialSurface, flags, state, mainHandler);
             }
             virtualDevice = ownedVirtualDevice;
             display = created;
@@ -430,7 +436,7 @@ final class VirtualDisplayController {
                 releaseDisplay();
                 return fail("createVirtualDisplay returned null");
             }
-            created.setSurface(pipe.surface);
+            if (initialSurface == null) created.setSurface(pipe.surface);
             displayId = created.getDisplay().getDisplayId();
             syncActualDisplaySize();
             if (ownedVirtualDevice != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -593,7 +599,7 @@ final class VirtualDisplayController {
             throw new IllegalStateException("command timed out");
         }
         try (InputStream input = process.getInputStream()) {
-            return new String(input.readNBytes(32_768), StandardCharsets.UTF_8);
+            return new String(BoundedInput.readAtMost(input, 32_768), StandardCharsets.UTF_8);
         }
     }
 
@@ -1114,7 +1120,7 @@ final class VirtualDisplayController {
         }
         String output;
         try (InputStream input = process.getInputStream()) {
-            output = new String(input.readNBytes(8192), StandardCharsets.UTF_8);
+            output = new String(BoundedInput.readAtMost(input, 8192), StandardCharsets.UTF_8);
         }
         invalidateAllowedContentCache();
         if (process.exitValue() != 0 || output.contains("Error:")) {
@@ -1665,6 +1671,15 @@ final class VirtualDisplayController {
         return acceptsInteractive(targetDisplayId, false);
     }
 
+    // On Android 12 both the virtual display and the phone share a power group.
+    private boolean phoneAwakeAndUnlocked() {
+        Context context = resolveContext();
+        PowerManager power = context.getSystemService(PowerManager.class);
+        KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
+        return power != null && power.isInteractive() && keyguard != null
+                && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked();
+    }
+
     private boolean acceptsInteractive(int targetDisplayId, boolean gestureStart) {
         if (targetDisplayId <= Display.DEFAULT_DISPLAY || targetDisplayId != displayId) {
             return fail("virtual display unavailable");
@@ -1672,6 +1687,10 @@ final class VirtualDisplayController {
         inputSerial++;
         inputPackage = null;
         inputUid = -1;
+        // Check here too: IME input does not go through injectInputEventOnce.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && !phoneAwakeAndUnlocked()) {
+            return fail("virtual display is not interactive");
+        }
         // Policy-consumed DOWN can return success. Check before injection, without replaying taps.
         boolean wake = gestureStart && !isInteractiveFast();
         if (!keepAwake("input", wake, DisplayUse.INPUT)) return fail("virtual display is not interactive");
@@ -1982,8 +2001,9 @@ final class VirtualDisplayController {
         Class<?> inputManagerClass = Class.forName(Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
                 ? "android.hardware.input.InputManagerGlobal" : "android.hardware.input.InputManager");
         Object manager = inputManagerClass.getDeclaredMethod("getInstance").invoke(null);
-        // Scopes injection to the verified foreground package UID.
-        Method inject = inputManagerClass.getDeclaredMethod("injectInputEvent", InputEvent.class, int.class, int.class);
+        Method inject = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                ? inputManagerClass.getDeclaredMethod("injectInputEvent", InputEvent.class, int.class, int.class)
+                : inputManagerClass.getDeclaredMethod("injectInputEvent", InputEvent.class, int.class);
         inject.setAccessible(true);
         cachedInputManager = manager;
         cachedInjectMethod = inject;
@@ -1993,7 +2013,26 @@ final class VirtualDisplayController {
         if (inputUid < 0) return false;
         resolveInputInjector();
         try {
-            Object result = cachedInjectMethod.invoke(cachedInputManager, event, mode, inputUid);
+            Object result;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                result = cachedInjectMethod.invoke(cachedInputManager, event, mode, inputUid);
+            } else {
+                // Android 12 has no target-UID parameter. Recheck the actual event
+                // display and the allowed foreground app immediately before each event.
+                int id = getDisplayId();
+                if (id <= Display.DEFAULT_DISPLAY || inputPackage == null
+                        || (int) InputEvent.class.getMethod("getDisplayId").invoke(event) != id
+                        || !phoneAwakeAndUnlocked()) {
+                    return false;
+                }
+                ComponentName top = DisplayContentInspector.allowedForeground(
+                        id, allowedPackages, HOME, permissionControllerPackage());
+                if (top == null || !inputPackage.equals(top.getPackageName())
+                        || resolveContext().getPackageManager().getPackageUid(inputPackage, 0) != inputUid) {
+                    return false;
+                }
+                result = cachedInjectMethod.invoke(cachedInputManager, event, mode);
+            }
             return !(result instanceof Boolean) || ((Boolean) result);
         } catch (InvocationTargetException failure) {
             if (failure.getCause() instanceof SecurityException) {

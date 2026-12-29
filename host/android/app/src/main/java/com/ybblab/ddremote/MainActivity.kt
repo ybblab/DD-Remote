@@ -7,7 +7,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -235,8 +234,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pair() {
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        if (NotificationGate.needsPermission(this)) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else if (!NotificationGate.ready(this)) {
+            startActivity(NotificationGate.settingsIntent(this))
         } else {
             beginPairing()
         }

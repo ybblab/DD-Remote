@@ -5,7 +5,6 @@ package com.ybblab.ddremote
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.IpPrefix
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -20,7 +19,20 @@ import android.os.ext.SdkExtensions
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.Inet4Address
+import java.nio.ByteBuffer
 import java.util.UUID
+
+/** IpPrefix has no public constructor on Android 12. Keep the link's exact IPv4 prefix. */
+internal data class LanSubnet(val address: Inet4Address, val prefixLength: Int) {
+    init { require(prefixLength in 1..32) }
+
+    private val mask = -1 shl (32 - prefixLength)
+    private val network = ByteBuffer.wrap(address.address).int and mask
+
+    fun contains(other: Inet4Address) = (ByteBuffer.wrap(other.address).int and mask) == network
+
+    override fun toString() = (24 downTo 0 step 8).joinToString(".") { ((network ushr it) and 255).toString() } + "/$prefixLength"
+}
 
 /** The owner's permission belongs to one selected network and is kept only for the current process. */
 internal class LanAccess(private val context: Context) {
@@ -136,7 +148,7 @@ internal class LanAccess(private val context: Context) {
     private var blocked = false
     private var server: RemoteHttpServer? = null
     private var registration: NsdManager.RegistrationListener? = null
-    private var binding: Pair<Inet4Address, IpPrefix>? = null
+    private var binding: Pair<Inet4Address, LanSubnet>? = null
     private val expirePending = Runnable { setEnabled(false) }
 
     init {
@@ -320,7 +332,8 @@ internal class LanAccess(private val context: Context) {
             }
             // Registering on one network needs Android 14, or Android 13 with SDK extension 3.
             val scoped = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
-                SdkExtensions.getExtensionVersion(Build.VERSION_CODES.TIRAMISU) >= 3
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    SdkExtensions.getExtensionVersion(Build.VERSION_CODES.TIRAMISU) >= 3)
             val service = NsdServiceInfo().apply {
                 serviceName = "DD-Remote " + UUID.randomUUID().toString().take(6)
                 serviceType = "_ddremote._tcp."
@@ -366,12 +379,13 @@ internal class LanAccess(private val context: Context) {
         return Fingerprint(prefix.toString(), gateway, dhcp, dns, domains)
     }
 
-    private fun address(properties: LinkProperties?, vpn: Boolean = false): Pair<Inet4Address, IpPrefix>? {
+    private fun address(properties: LinkProperties?, vpn: Boolean = false): Pair<Inet4Address, LanSubnet>? {
         val link = properties?.linkAddresses?.firstOrNull {
             val ip = it.address
             ip is Inet4Address && (isPrivateLanAddress(ip) || (vpn && isVirtualAddress(ip))) && it.prefixLength in 1..32
         } ?: return null
-        return (link.address as Inet4Address) to IpPrefix(link.address, link.prefixLength)
+        val ip = link.address as Inet4Address
+        return ip to LanSubnet(ip, link.prefixLength)
     }
 
     internal companion object {
